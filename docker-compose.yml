@@ -1,0 +1,28 @@
+# Multi-agent crypto paper-trading firm.
+#   docker compose up -d --build     # build and start
+#   docker compose logs -f firm      # follow logs
+# Everything the firm records (SQLite database, evidence folders, agent
+# sandboxes) lives in ./data in this project folder.
+services:
+  firm:
+    build: .
+    image: crypto-paper-firm:latest
+    container_name: crypto-paper-firm
+    restart: unless-stopped
+    # Run as the host user so ./data stays owned by you and the mounted
+    # Claude Code login (~/.claude, mode 600) is readable.
+    user: "${FIRM_UID:-1001}:${FIRM_GID:-1001}"
+    env_file:
+      - path: firm.env
+        required: false
+    environment:
+      DATA_DIR: /app/data
+      ADDR: 0.0.0.0:8080
+    ports:
+      # Dashboard on port 8080 on all interfaces. Set DASHBOARD_BIND=127.0.0.1 to keep it local-only.
+      - "${DASHBOARD_BIND:-0.0.0.0}:${DASHBOARD_PORT:-8080}:8080"
+    volumes:
+      - ./data:/app/data
+      # The same Claude Code installation and login used on this machine.
+      - ${HOME}/.local/share/claude:/opt/claude:ro
+      - ${HOME}/.claude:/home/firm/.claude

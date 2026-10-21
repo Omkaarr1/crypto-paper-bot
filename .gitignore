@@ -1,0 +1,9 @@
+# Secrets and local environment
+.env
+# Live firm data: SQLite database, evidence folders, agent sandboxes
+data/
+# Build output
+bin/
+*.db
+*.db-wal
+*.db-shm

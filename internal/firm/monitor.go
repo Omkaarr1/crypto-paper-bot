@@ -1,0 +1,165 @@
+package firm
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"time"
+
+	"cryptofirm/internal/market"
+	"cryptofirm/internal/model"
+)
+
+// monitor is the Position Monitor's loop: mark the book to market, enforce
+// the stop-loss and take-profit levels approved at entry, and record equity.
+func (f *Firm) monitor(ctx context.Context) {
+	tick := time.NewTicker(f.cfg.MonitorInterval)
+	defer tick.Stop()
+	lastEquity := time.Time{}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		f.ledgerMu.Lock()
+		if f.ledger.rollDay() {
+			f.saveLedgerLocked()
+		}
+		f.ledgerMu.Unlock()
+		f.refreshMarks(ctx)
+		f.checkExits(ctx)
+		l := f.book()
+		if time.Since(lastEquity) >= time.Minute {
+			f.recordEquity(l)
+			lastEquity = time.Now()
+		}
+		f.mu.Lock()
+		f.status.MonitorAt = time.Now()
+		f.mu.Unlock()
+		f.bus.Publish("portfolio", f.PortfolioView())
+	}
+}
+
+// refreshMarks fetches live prices for held coins and revalues the book.
+func (f *Firm) refreshMarks(ctx context.Context) {
+	held := f.heldCoins()
+	if len(held) == 0 {
+		return
+	}
+	syms := make([]string, len(held))
+	for i, c := range held {
+		syms[i] = f.mkt.Symbol(c)
+	}
+	px, err := f.mkt.Prices(ctx, syms)
+	if err != nil {
+		return
+	}
+	rate := f.mkt.USDTINR(ctx)
+	prices := map[string]float64{}
+	for _, c := range held {
+		prices[c] = px[f.mkt.Symbol(c)]
+	}
+	f.ledgerMu.Lock()
+	f.ledger.mark(prices, rate)
+	f.saveLedgerLocked()
+	f.ledgerMu.Unlock()
+}
+
+func (f *Firm) markBook(snap *market.Snapshot) {
+	prices := map[string]float64{}
+	for c, d := range snap.Coins {
+		prices[c] = d.PriceUSDT
+	}
+	f.ledgerMu.Lock()
+	f.ledger.mark(prices, snap.USDTINR)
+	f.saveLedgerLocked()
+	f.ledgerMu.Unlock()
+}
+
+func (f *Firm) checkExits(ctx context.Context) {
+	l := f.book()
+	for _, p := range l.Positions {
+		var source, why string
+		switch {
+		case p.StopUSDT > 0 && p.LastUSDT > 0 && p.LastUSDT <= p.StopUSDT:
+			source, why = "stop_loss", fmt.Sprintf("price %.6g ≤ stop %.6g", p.LastUSDT, p.StopUSDT)
+		case p.TargetUSDT > 0 && p.LastUSDT >= p.TargetUSDT:
+			source, why = "take_profit", fmt.Sprintf("price %.6g ≥ target %.6g", p.LastUSDT, p.TargetUSDT)
+		case !p.TimeStopAt.IsZero() && time.Now().After(p.TimeStopAt):
+			source, why = "time_exit", fmt.Sprintf("holding period ended at %s with neither stop nor target hit (price %.6g)", p.TimeStopAt.In(ist).Format("02 Jan 15:04"), p.LastUSDT)
+		default:
+			continue
+		}
+		coin := p.Coin
+		f.log("warn", "risk", "position_monitor", 0, fmt.Sprintf("%s triggered on %s: %s (pre-approved at entry by the CIO)", source, coin, why), nil)
+		var o *model.Order
+		var tr *model.Trade
+		f.sysWork("position_monitor", 0, "Exit "+coin+" ("+source+")", func() (string, string, error) {
+			var err error
+			o, tr, err = f.execute(ctx, execRequest{Coin: coin, Side: "SELL", SellFraction: 1, Source: source, Style: "aggressive",
+				MaxSlippageBps: f.cfg.MaxSlippageBps, Note: why, ProposalID: p.ProposalID})
+			if err != nil {
+				return "", "", err
+			}
+			return orderLine(o), orderEvidence(o), nil
+		})
+		if o != nil && o.Status != "rejected" {
+			f.announceFill(o, tr)
+			f.memo(0, "position_monitor", "cro", "alert", fmt.Sprintf("%s executed on %s", source, coin), orderLine(o), coin, fmt.Sprintf("order:%d", o.ID))
+		}
+	}
+}
+
+func (f *Firm) recordEquity(l *Ledger) {
+	f.store.AddEquity(model.EquityPoint{TS: time.Now(), Equity: round2(l.Equity()), Cash: round2(l.Cash), Invested: round2(l.invested()),
+		Realized: round2(l.RealizedINR), Unrealized: round2(l.unrealized())})
+}
+
+// reconcile rebuilds cash and positions from every recorded execution and
+// compares them with the book.
+func (f *Firm) reconcile() map[string]any {
+	orders, _ := f.store.ListOrders(0, 100000)
+	l := f.book()
+	cash := l.StartingCapital
+	qty := map[string]float64{}
+	for _, o := range orders {
+		if o.Status == "rejected" {
+			continue
+		}
+		switch o.Side {
+		case "BUY":
+			cash -= o.NotionalINR + o.FeeINR
+			qty[o.Coin] += o.FilledQty
+		case "SELL":
+			cash += o.NotionalINR - o.FeeINR
+			qty[o.Coin] -= o.FilledQty
+		}
+	}
+	var breaks []string
+	if math.Abs(cash-l.Cash) > 0.05 {
+		breaks = append(breaks, fmt.Sprintf("cash: rebuilt ₹%.2f vs book ₹%.2f", cash, l.Cash))
+	}
+	for coin, q := range qty {
+		bq := 0.0
+		if p := l.Positions[coin]; p != nil {
+			bq = p.Qty
+		}
+		if math.Abs(q-bq) > 1e-9*math.Max(1, math.Abs(q)) && !(bq == 0 && math.Abs(q)*priceOr(l, coin) < 1) {
+			breaks = append(breaks, fmt.Sprintf("%s: rebuilt %.8f vs book %.8f", coin, q, bq))
+		}
+	}
+	for coin, p := range l.Positions {
+		if _, ok := qty[coin]; !ok {
+			breaks = append(breaks, fmt.Sprintf("%s: book holds %.8f with no executions", coin, p.Qty))
+		}
+	}
+	return map[string]any{"executions": len(orders), "rebuilt_cash_inr": round2(cash), "book_cash_inr": round2(l.Cash), "breaks": len(breaks), "details": breaks}
+}
+
+func priceOr(l *Ledger, coin string) float64 {
+	if p := l.Positions[coin]; p != nil {
+		return p.LastINR
+	}
+	return 1
+}
