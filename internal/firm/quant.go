@@ -220,6 +220,12 @@ func (f *Firm) sizingRef(equity, rate, entry, stop, halfKelly, dailyVolPct, var9
 		// Gap-aware cap: a bad day (1-day VaR95) may cost at most this multiple of the risk budget.
 		s.VaRCapINR = round2(s.RiskBudgetINR * f.cfg.VaRBudgetMultiple / (var95Pct / 100))
 	}
+	pickSize(s)
+	return s
+}
+
+// pickSize sets the recommendation to the smallest of the calculator's sizes.
+func pickSize(s *model.SizingRef) {
 	type c struct {
 		name string
 		v    float64
@@ -233,11 +239,31 @@ func (f *Firm) sizingRef(equity, rate, entry, stop, halfKelly, dailyVolPct, var9
 	}
 	cands = append(cands, c{"half-Kelly", s.HalfKellyINR})
 	sort.SliceStable(cands, func(i, j int) bool { return cands[i].v < cands[j].v })
-	s.RecommendedINR, s.Binding = cands[0].v, cands[0].name
+	s.RecommendedINR, s.Binding = math.Max(0, cands[0].v), cands[0].name
 	if s.HalfKellyINR == 0 {
 		s.Binding = "half-Kelly is zero: no positive expected value at these levels"
 	}
-	return s
+}
+
+// roomAfterHolding turns the calculator's whole-position sizes into the
+// size of an add: each one is a size for the whole position, so what is
+// already held comes off every one of them.
+func roomAfterHolding(s *model.SizingRef, held float64) {
+	if held <= 0 || s.RecommendedINR <= 0 {
+		return
+	}
+	s.HeldINR = round2(held)
+	for _, v := range []*float64{&s.SizeByRiskINR, &s.PositionCapINR, &s.VolTargetINR, &s.VaRCapINR, &s.HalfKellyINR} {
+		if *v > 0 {
+			*v = round2(math.Max(0, *v-held))
+		}
+	}
+	kellyZero := s.HalfKellyINR == 0
+	pickSize(s)
+	if kellyZero && s.Binding != "" {
+		s.Binding = "half-Kelly room used up by the holding"
+	}
+	s.Binding += fmt.Sprintf(" (after the ₹%.0f already held)", held)
 }
 
 // ---------- Risk analyst: possible loss and portfolio impact ----------

@@ -471,6 +471,7 @@ type SizingRef struct {
 	ProposedINR    float64 `json:"proposed_inr,omitempty"`
 	// Recovery decider: RecommendedINR = BaseINR × RecoveryScale × LearnedMultiple,
 	// never above the risk budget or the position cap.
+	HeldINR         float64 `json:"held_inr,omitempty"` // an add: every size above is room left after this holding
 	BaseINR         float64 `json:"base_inr,omitempty"`
 	RecoveryScale   float64 `json:"recovery_scale,omitempty"`
 	LearnedMultiple float64 `json:"learned_multiple,omitempty"`

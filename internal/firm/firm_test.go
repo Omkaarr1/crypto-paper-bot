@@ -1038,3 +1038,39 @@ func TestSwapsAreSizedInTheBindingResource(t *testing.T) {
 		t.Errorf("at equal β a swap frees about as much as it buys, and gains: %+v", sw)
 	}
 }
+
+// ---------- Concept fixes from the cycle 23 walkthrough ----------
+
+func TestAddIsSizedAsTheRoomLeftAfterTheHolding(t *testing.T) {
+	f := newTestFirm(t)
+	s := f.sizingRef(100000, 1, 100, 95, 0.12, 4, 6) // half-Kelly ₹12,000 for the whole position
+	fresh := s.RecommendedINR
+	roomAfterHolding(s, 9000)
+	if s.HeldINR != 9000 || s.RecommendedINR > fresh-9000+1 || !strings.Contains(s.Binding, "already held") {
+		t.Errorf("an add is the whole-position size less the ₹9,000 held: fresh ₹%.0f → add ₹%.0f (%s)", fresh, s.RecommendedINR, s.Binding)
+	}
+	roomAfterHolding(s, 50000)
+	if s.RecommendedINR != 0 {
+		t.Errorf("a holding above every whole-position size leaves no room for an add: ₹%.0f", s.RecommendedINR)
+	}
+}
+
+func TestPairRemovalNoticeBecomesADelistingOfOurPair(t *testing.T) {
+	a := market.Announcement{Title: "Notice of Removal of Spot Trading Pairs - 2026-10-23", Released: time.Now()}
+	body := `<p>Binance will remove and cease trading on the following spot trading pairs:</p><ul><li>BONK/FDUSD, JUP/FDUSD</li><li>LDO/FDUSD, WAL/BNB</li><li>ALT/USDT</li></ul>`
+	d := market.ParsePairRemoval(a, "2026-10-23", body, "USDT")
+	if d == nil || strings.Join(d.Coins, ",") != "ALT" || !strings.Contains(d.Title, "ALT/USDT") {
+		t.Fatalf("only the USDT pair the firm trades counts: %+v", d)
+	}
+	if market.ParsePairRemoval(a, "2026-10-23", "<li>BONK/FDUSD</li><li>WAL/BNB</li>", "USDT") != nil {
+		t.Error("a notice with no USDT pair does not affect the firm")
+	}
+}
+
+func TestClearedExitIsOnlyASellThatPassedTheHardChecks(t *testing.T) {
+	pass := []model.Approval{{AgentID: "risk_engine", Decision: "pass"}}
+	fail := []model.Approval{{AgentID: "risk_engine", Decision: "fail"}}
+	if !clearedExit(&model.Proposal{Action: "SELL", Approvals: pass}) || clearedExit(&model.Proposal{Action: "SELL", Approvals: fail}) || clearedExit(&model.Proposal{Action: "BUY", Approvals: pass}) {
+		t.Error("only a sell that passed the risk engine had its capacity counted for later buys")
+	}
+}

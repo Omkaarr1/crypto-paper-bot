@@ -715,6 +715,7 @@ func (r *cycleRun) research(st *model.StageRecord) (string, any, error) {
 	team = append(team, "quant_researcher")
 	coins := r.candidates
 	r.wait(r.posDone, 45*time.Second, "Positioning report")
+	r.wait(r.newsDone, 60*time.Second, "News report")
 	var mu sync.Mutex
 	var firstErr error
 	parallel(team, func(id string) {
@@ -977,6 +978,15 @@ func (r *cycleRun) portfolio(st *model.StageRecord) (string, any, error) {
 	}
 	r.waitAudit(3 * time.Minute)
 	r.wait(r.newsDone, 3*time.Minute, "News report")
+	// The plan was set at the start of the cycle; its hold verdicts are
+	// refreshed now that this cycle's forecasts exist.
+	if plan := f.recoveryPlan(); plan != nil {
+		r.mu.Lock()
+		r.recovery = plan
+		r.mu.Unlock()
+		f.store.SetState("recovery_plan", plan)
+		r.saveDigest()
+	}
 
 	sizing := map[string]*model.SizingRef{}
 	learned := map[string]*model.LearnScore{}
@@ -1151,6 +1161,7 @@ func (r *cycleRun) risk(st *model.StageRecord) (string, any, error) {
 	sort.SliceStable(r.proposals, func(i, j int) bool { return rank(r.proposals[i]) < rank(r.proposals[j]) })
 	pending := map[string]float64{}
 	freed := 0
+	var exits []string // sells cleared by the hard checks: their capacity funds the buys after them
 	cycleCoins := map[string]string{}
 	for _, p := range r.proposals {
 		var ok bool
@@ -1201,8 +1212,25 @@ func (r *cycleRun) risk(st *model.StageRecord) (string, any, error) {
 		}
 		if ok && p.Action == "SELL" {
 			pending[p.Coin] -= p.CurrentINR
+			exits = append(exits, p.Coin)
 			if p.SellFraction >= 0.999 {
 				freed++
+			}
+		}
+		if ok && p.Action == "BUY" {
+			if len(exits) > 0 {
+				p.Checks = append(p.Checks, model.Check{Agent: "risk_engine", Name: "paired exits", Result: "pass",
+					Detail: fmt.Sprintf("sized with the capacity freed by the exit of %s cleared this cycle; if that exit is rejected or does not execute, this buy is re-checked against the live limits at fill", strings.Join(exits, ", "))})
+			}
+			// Keep the record self-consistent when the engine changed the size.
+			var adj []string
+			for _, c := range p.Checks {
+				if c.Agent == "risk_engine" && c.Result == "adjusted" {
+					adj = append(adj, c.Name)
+				}
+			}
+			if len(adj) > 0 {
+				p.Rationale += fmt.Sprintf(" [Risk engine: size adjusted from ₹%.0f to ₹%.0f by the %s check.]", p.SizeINR, p.CurrentINR, strings.Join(adj, " and "))
 			}
 		}
 		if !ok {
@@ -1628,8 +1656,8 @@ func (r *cycleRun) execution(st *model.StageRecord) (string, any, error) {
 		// re-checked against the live book.
 		if p.Action == "BUY" && !sellsChecked {
 			sellsChecked = true
-			for _, q := range approved {
-				sellMissed = sellMissed || (q.Action == "SELL" && q.Status != "executed")
+			for _, q := range r.proposals {
+				sellMissed = sellMissed || (clearedExit(q) && q.Status != "executed")
 			}
 		}
 		live := livePx[f.mkt.Symbol(p.Coin)]
@@ -2212,6 +2240,12 @@ func (r *cycleRun) halfKelly(coin string, m *model.MathSheet) float64 {
 }
 
 func sameLevels(a, b float64) bool { return a > 0 && b > 0 && math.Abs(a/b-1) < 0.002 }
+
+// clearedExit reports whether a sell passed the hard checks, so its freed
+// capacity was counted for the buys after it.
+func clearedExit(p *model.Proposal) bool {
+	return p.Action == "SELL" && len(p.Approvals) > 0 && p.Approvals[0].AgentID == "risk_engine" && p.Approvals[0].Decision == "pass"
+}
 
 // positioningOf is a copy of the Positioning Officer's data for a coin.
 func (r *cycleRun) positioningOf(coin string) *model.Positioning {

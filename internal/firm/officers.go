@@ -275,17 +275,23 @@ func newsSchema() js {
 func (r *cycleRun) newsOfficer() (string, error) {
 	f := r.f
 	ctx, cancel := context.WithTimeout(r.ctx, 60*time.Second)
+	defer cancel()
 	heads, errs := f.mkt.Headlines(ctx, time.Now().Add(-24*time.Hour))
 	delist, err1 := f.mkt.BinanceAnnouncements(ctx, market.CatalogDelisting, 20)
 	latest, err2 := f.mkt.BinanceAnnouncements(ctx, market.CatalogLatestNews, 20)
-	cancel()
 	for _, e := range []error{err1, err2} {
 		if e != nil {
 			errs = append(errs, "Binance announcements: "+e.Error())
 		}
 	}
+	var pairNotes []string
 	if err1 == nil {
-		f.setDelistings(r.c.ID, market.SpotDelistings(delist))
+		ds := market.SpotDelistings(delist)
+		removals := f.mkt.PairRemovals(ctx, delist, 14*24*time.Hour)
+		for _, d := range removals {
+			pairNotes = append(pairNotes, d.Title)
+		}
+		f.setDelistings(r.c.ID, append(ds, removals...))
 	}
 	var anns []map[string]string
 	for _, a := range append(delist, latest...) {
@@ -330,6 +336,7 @@ The firm's coins: %s. Held now: %s.
 		Sections: func(p *Pack) {
 			p.Add(ScopeMarketNews, fmt.Sprintf("Headlines from the crypto press, last 24 hours (%d)", len(items)), items)
 			p.Add(ScopeMarketNews, "Binance announcements, last 30 days (delistings and exchange news)", anns)
+			p.Add(ScopeMarketNews, "USDT pairs removed by Binance's pair-removal notices (read from their bodies; a removed COIN/USDT pair blocks buys like a delisting)", orNone(pairNotes))
 		},
 		Mock: func() any {
 			return map[string]any{"summary": fmt.Sprintf("%d headlines read; nothing material for the firm's coins (simulated).", len(items)), "market_wide": []any{}, "coin_events": []any{}, "confidence": 50}

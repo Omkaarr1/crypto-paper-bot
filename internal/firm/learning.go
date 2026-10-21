@@ -582,6 +582,9 @@ func (r *cycleRun) decide(sz *model.SizingRef, coin, origin string, ev, rr, stop
 		expR = ev / stopPct
 	}
 	ls := L.score(learnX(ev, confirm, rr, z, vol, r.c.Regime, origin, held), expR)
+	if pos := r.f.book().Positions[coin]; pos != nil && sz != nil && sz.HeldINR == 0 {
+		roomAfterHolding(sz, pos.ValueINR)
+	}
 	if sz != nil && sz.RecommendedINR > 0 {
 		sz.BaseINR, sz.RecoveryScale, sz.LearnedMultiple = sz.RecommendedINR, plan.Scale, ls.Multiple
 		sz.DeciderFactor = round2(plan.Scale * ls.Multiple)

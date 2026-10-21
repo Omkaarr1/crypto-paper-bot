@@ -839,7 +839,8 @@ func (r *cycleRun) auditNote() string {
 	_, plan := r.learning()
 	return fmt.Sprintf(`LOSS AUDIT & LEARNING: your briefing has the Loss Auditor's latest audit, the Recovery Decider's plan (mode %s, size scale ×%.2f), the outcome learner and every approver's track record, yours included.
 - Check each proposal against the audit's approver checks and patterns. If it repeats a named loss pattern, say which and respond through size within the size policy; reject only if the audit shows that pattern lost money over several trades and the house EV does not already price it.
-- Each BUY's calculator size already includes the recovery scale and its learned multiple (sizing_calculator.decider_note and learning). Do not cut again for the same drawdown or the same learned pattern.
+- Each BUY's calculator size already includes the recovery scale and its learned multiple (sizing_calculator.decider_note and learning), and for an add it is the room left after the holding (held_inr). The Risk Allocator and the risk engine have already fitted it to the stress, VaR, exposure and position limits. Do not cut again for the same drawdown, the same learned pattern, whole-position size or portfolio capacity, and do not impose caps (cluster caps, concentration caps) that are not among the firm's limits.
+- A buy that counts on an exit cleared this cycle (control check "paired exits") is re-checked at fill if you reject that exit; rule on the pair consistently.
 - Use your track record: rejections whose counterfactual made money mean you are too strict; approvals that lose on average mean you are too loose.
 - A loss is never a reason to stop adding positive-EV trades (house rule 8).`, plan.Mode, plan.Scale)
 }

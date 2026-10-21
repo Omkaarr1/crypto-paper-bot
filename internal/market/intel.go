@@ -260,6 +260,7 @@ func parseFeedTime(s string) time.Time {
 type Announcement struct {
 	Catalog  string    `json:"catalog"`
 	Title    string    `json:"title"`
+	Code     string    `json:"code"`
 	Released time.Time `json:"released"`
 }
 
@@ -277,6 +278,7 @@ func (c *Client) BinanceAnnouncements(ctx context.Context, catalog, n int) ([]An
 				Name     string `json:"catalogName"`
 				Articles []struct {
 					Title    string `json:"title"`
+					Code     string `json:"code"`
 					Released int64  `json:"releaseDate"`
 				} `json:"articles"`
 			} `json:"catalogs"`
@@ -289,7 +291,7 @@ func (c *Client) BinanceAnnouncements(ctx context.Context, catalog, n int) ([]An
 	var out []Announcement
 	for _, cat := range v.Data.Catalogs {
 		for _, a := range cat.Articles {
-			out = append(out, Announcement{Catalog: cat.Name, Title: a.Title, Released: time.UnixMilli(a.Released)})
+			out = append(out, Announcement{Catalog: cat.Name, Title: a.Title, Code: a.Code, Released: time.UnixMilli(a.Released)})
 		}
 	}
 	return out, nil
@@ -330,4 +332,53 @@ func SpotDelistings(anns []Announcement) []Delisting {
 		}
 	}
 	return out
+}
+
+// ---------- spot pair removals ----------
+
+var (
+	pairNoticeRe = regexp.MustCompile(`^Notice of Removal of Spot Trading Pairs\D*(\d{4}-\d{2}-\d{2})`)
+	pairRe       = regexp.MustCompile(`\b([A-Z0-9]{2,15})/([A-Z]{3,5})\b`)
+)
+
+// PairRemovals reads the bodies of recent "Notice of Removal of Spot Trading
+// Pairs" announcements: their titles name no coins. A removed COIN/quote
+// pair (the pair the firm trades) is returned as a delisting for the firm.
+func (c *Client) PairRemovals(ctx context.Context, anns []Announcement, within time.Duration) []Delisting {
+	var out []Delisting
+	for _, a := range anns {
+		m := pairNoticeRe.FindStringSubmatch(a.Title)
+		if m == nil || a.Code == "" || time.Since(a.Released) > within {
+			continue
+		}
+		var v struct {
+			Data struct {
+				Body string `json:"body"`
+			} `json:"data"`
+		}
+		if err := c.getJSON(ctx, "https://www.binance.com/bapi/composite/v1/public/cms/article/detail/query?articleCode="+url.QueryEscape(a.Code), &v); err != nil {
+			continue
+		}
+		if d := ParsePairRemoval(a, m[1], v.Data.Body, c.quote); d != nil {
+			out = append(out, *d)
+		}
+	}
+	return out
+}
+
+// ParsePairRemoval picks the COIN/quote pairs out of a pair-removal notice.
+func ParsePairRemoval(a Announcement, date, body, quote string) *Delisting {
+	seen := map[string]bool{}
+	d := &Delisting{Date: date, Announced: a.Released}
+	for _, m := range pairRe.FindAllStringSubmatch(tagRe.ReplaceAllString(body, " "), -1) {
+		if m[2] == quote && !seen[m[1]] {
+			seen[m[1]] = true
+			d.Coins = append(d.Coins, m[1])
+		}
+	}
+	if len(d.Coins) == 0 {
+		return nil
+	}
+	d.Title = fmt.Sprintf("%s: removes %s/%s", a.Title, strings.Join(d.Coins, "/"+quote+", "), quote)
+	return d
 }
