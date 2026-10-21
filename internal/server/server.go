@@ -45,6 +45,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/forecasts/{id}", s.json(s.forecastDetail))
 	mux.HandleFunc("GET /api/calibration", s.json(func(r *http.Request) (any, error) { return s.f.CalibrationView(), nil }))
 	mux.HandleFunc("GET /api/learning", s.json(func(r *http.Request) (any, error) { return s.f.LearningView(), nil }))
+	mux.HandleFunc("GET /api/officers", s.json(func(r *http.Request) (any, error) { return s.f.OfficersView(), nil }))
 	mux.HandleFunc("GET /api/proposals", s.json(func(r *http.Request) (any, error) {
 		return s.st.ListProposals(qi64(r, "cycle"), r.URL.Query().Get("status"), qi(r, "limit"))
 	}))

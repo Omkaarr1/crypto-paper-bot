@@ -277,6 +277,10 @@ func (f *Firm) complianceMonitor(p *model.Proposal, snap *market.Snapshot, l *Le
 			return fail("stop-out cooldown", fmt.Sprintf("%s stopped out %s ago (cooldown %s)", p.Coin, time.Since(t).Round(time.Minute), f.cfg.StopCooldown))
 		}
 		add("stop-out cooldown", "pass", "no recent stop-out")
+		if d, ok := f.delistingOf(p.Coin); ok {
+			return fail("delisting", fmt.Sprintf("Binance will delist %s from spot on %s (%q, announced %s)", p.Coin, d.Date, d.Title, d.Announced.In(ist).Format("02 Jan")))
+		}
+		add("delisting", "pass", "no Binance spot delisting announced for "+p.Coin)
 		if cd := snap.Coins[p.Coin]; cd != nil && len(cd.DataIssues) > 0 {
 			return fail("data quality", "unreliable data: "+cd.DataIssues[0])
 		}

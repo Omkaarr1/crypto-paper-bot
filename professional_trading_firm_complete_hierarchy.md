@@ -563,6 +563,28 @@ Responsibilities:
 -   Review strategy launches, suspensions, and closures.
 -   Avoid allocating capital solely on the basis of recent returns.
 
+## 5.7 Portfolio Risk Allocator (reporting officer)
+
+Reports to the Portfolio Manager, and through them to the Desk Head, the
+CIO, the CEO and the Board: it sends its plan to every level above it
+each cycle. It works alongside portfolio construction and adds no delay.
+
+The firm's risk limits (portfolio stress, value-at-risk, gross exposure,
+cash and position slots) are a shared budget. Without an allocator the
+budget goes to whichever trade is checked first, not to the best one.
+
+Responsibilities:
+
+-   Identify the binding resource: the limit with the least room left.
+-   Rank new ideas and additions to existing positions by expected profit
+    per unit of that resource.
+-   Size each candidate, in rank order, to fit the remaining capacity.
+-   Identify swaps: selling a weaker holding to fund a better candidate
+    when the candidate's expected profit exceeds the holding's expected
+    profit plus the cost of exiting it.
+-   Give the PM the plan before proposals are made, and give approvers
+    the rank and fitted size of every proposal.
+
 ------------------------------------------------------------------------
 
 # 6. Research Department
@@ -667,6 +689,49 @@ Responsibilities:
 The research team should clearly separate sourced facts, estimates,
 assumptions, and opinions. This makes later review and error analysis
 much easier.
+
+## 6.9 Derivatives Positioning Officer (reporting officer)
+
+Reports to the Head of Research, and through them to the CIO, the CEO
+and the Board: it reports to every level above it each cycle. It runs
+alongside screening, so the forecast panel has its report before it
+forecasts.
+
+Spot prices show what has happened; the futures market shows how
+leveraged traders are positioned, which shapes what can happen next.
+
+Responsibilities:
+
+-   Collect, for every coin traded or held, the funding rate, the
+    perpetual premium over spot, open interest and its 24-hour change,
+    the long/short account ratio and taker buy/sell flow.
+-   Flag crowded longs (rich funding with rising open interest), very
+    high carry, crowded shorts, deleveraging and one-sided taker flow.
+-   Present flags as context for probabilities, not as trade signals on
+    their own; research links very high futures carry with later crashes
+    and long liquidations.
+
+## 6.10 News & Incident Officer (reporting officer)
+
+Reports to the Head of Research, and through them to the CIO, the CEO
+and the Board: it reports to every level above it each cycle. It runs
+alongside research; the PM and the approvers receive its report before
+they decide.
+
+Responsibilities:
+
+-   Read the last 24 hours of crypto news and the exchange's
+    announcements every cycle.
+-   Report events that can move or impair the firm's coins within the
+    holding period: exploits, delistings and monitoring tags, regulatory
+    or legal action, token unlocks, listings and integrations.
+-   Grade each event's severity and the action it calls for: avoid new
+    buys, cut size, watch, or supportive.
+-   Match events to coins by meaning, never by a ticker that happens to
+    be a common word, and never infer an event that no source states.
+-   Maintain the exchange's spot delisting list, which blocks new buys of
+    a delisted coin automatically.
+-   Raise a firm-wide alert for every high-severity event.
 
 ------------------------------------------------------------------------
 
@@ -778,6 +843,27 @@ Responsibilities may include:
 
 A high historical return is not sufficient evidence that a strategy is
 robust.
+
+## 7.9 Outcome Learner (reinforcement-learning engine)
+
+Reports to the Head of Quantitative Research, and through them to the
+CIO, the CEO and the Board.
+
+Responsibilities:
+
+-   Treat every closed position as one learning episode. Its context is
+    what was known at the decision (expected value, confirmations,
+    reward-to-risk, extension, volatility, regime, strategy, whether it
+    was an addition); its reward is the realised R-multiple minus the
+    R-multiple the house model expected.
+-   Fit a regularised Bayesian model that slowly forgets old trades, so
+    the firm adapts as markets change.
+-   Score every new buy and set a bounded size multiple that moves away
+    from one only as evidence accumulates; a handful of trades never
+    moves size much.
+-   Keep each approver's track record, including what rejected trades
+    would have made.
+-   Never lift a position above the hard risk limits.
 
 ------------------------------------------------------------------------
 
@@ -917,6 +1003,43 @@ The analyst's ability to block, reject, or force a reduction depends on
 the firm's policies and delegated authority. A CRO and designated risk
 controls should have sufficient independence to challenge investment
 personnel.
+
+## 8.12 Recovery Decider
+
+Reports to the CRO, and through them to the CEO and the Board.
+
+After losses a firm must neither chase them nor freeze. The Recovery
+Decider makes recovery a process rather than a gamble.
+
+Responsibilities:
+
+-   Set, every cycle, a size scale from the drawdown from peak, the
+    day's profit and loss and the losing streak: one near the peak,
+    falling smoothly to a floor. A loss never raises it.
+-   Track the loss to recover and how many positive-expected-value
+    trades at the current size would close it.
+-   Keep the firm adding positive-expected-value trades; never choose or
+    size a trade to win a loss back.
+-   Review every losing open position: hold while the remaining trade
+    has positive expected value, flag an exit when it does not.
+
+## 8.13 Loss Auditor
+
+Reports to the CRO, and through them to the CEO and the Board. Its audit
+reaches the PM, every approver and leadership in their next decision,
+and every employee through a firm-wide lesson.
+
+Responsibilities:
+
+-   Gather the facts behind every loss: the evidence at the decision,
+    the price path while held and after the exit, the exit reason, the
+    costs and the approval chain.
+-   Classify each loss's root cause, separating avoidable process errors
+    from normal variance.
+-   Find patterns that repeat across trades, with counts.
+-   Write checks for the approvers, guidance for the PM and a recovery
+    plan that balances the loss without forcing it.
+-   Re-audit when losses change; otherwise keep the last audit in force.
 
 ------------------------------------------------------------------------
 
@@ -2067,6 +2190,20 @@ bank or global hedge fund, each category can contain multiple teams.
   Model Validation                    Independent assessment of model
                                       methodology, assumptions,
                                       implementation, and suitability
+
+  Positioning Officer                 Reports futures-market positioning
+
+  News & Incident Officer             Reports news events and delistings
+
+  Risk Allocator                      Allocates the binding risk budget
+
+  Outcome Learner                     Learns sizing from realised outcomes
+
+  Recovery Decider                    Scales risk down after losses
+
+  Loss Auditor                        Investigates losses and their causes
+
+  R-multiple                          Profit or loss ÷ planned loss at stop
   -----------------------------------------------------------------------
 
 ------------------------------------------------------------------------

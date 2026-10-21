@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -881,5 +882,159 @@ func TestAuditRecoveryPlanReadsOldAndNewShapes(t *testing.T) {
 		if err := json.Unmarshal([]byte(in), &x); err != nil || len(x) != want {
 			t.Errorf("%s → %v %v, want %d items", in, x, err, want)
 		}
+	}
+}
+
+// ---------- Reporting officers ----------
+
+func TestPositioningFlags(t *testing.T) {
+	cases := []struct {
+		p    model.Positioning
+		want string
+	}{
+		{model.Positioning{FundingPct: 0.06, FundingAnnualPct: 65.7}, "hot carry"},
+		{model.Positioning{FundingPct: 0.035, OIChange24hPct: 14}, "crowded longs"},
+		{model.Positioning{FundingPct: 0.035, OIChange24hPct: 3}, ""},
+		{model.Positioning{FundingPct: -0.02, LongShortRatio: 0.8}, "shorts paying"},
+		{model.Positioning{FundingPct: 0.01, OIChange24hPct: -15}, "deleveraging"},
+		{model.Positioning{FundingPct: 0.01, TakerBuySell24h: 1.2}, "aggressive buying"},
+		{model.Positioning{FundingPct: 0.01, TakerBuySell24h: 1.0}, ""},
+	}
+	for _, c := range cases {
+		fl := positioningFlags(&c.p)
+		got := ""
+		if len(fl) > 0 {
+			got = flagName(fl[0])
+		}
+		if got != c.want {
+			t.Errorf("%+v → %q, want %q (%v)", c.p, got, c.want, fl)
+		}
+	}
+}
+
+func TestSpotDelistingsBlockNewBuys(t *testing.T) {
+	now := time.Now()
+	ds := market.SpotDelistings([]market.Announcement{
+		{Title: "Binance Will Delist EPIC, QUICK on 2099-10-28", Released: now},
+		{Title: "Binance Will Delist SOL and SLX (SLIMEX) on 2099-11-03", Released: now},
+		{Title: "Binance Futures Will Delist PTBUSDT and MITOUSDT USDⓈ-M Perpetual Contracts (2026-10-23)", Released: now},
+		{Title: "Binance Alpha Will Remove SUP, CUDIS (2026-10-09)", Released: now},
+		{Title: "Notice of Removal of Spot Trading Pairs - 2026-10-23", Released: now},
+	})
+	if len(ds) != 2 || strings.Join(ds[0].Coins, ",") != "EPIC,QUICK" || strings.Join(ds[1].Coins, ",") != "SOL,SLX" {
+		t.Fatalf("spot delistings parsed wrongly: %+v", ds)
+	}
+	f := newTestFirm(t)
+	f.delist = ds
+	snap := testSnapshot()
+	price := snap.Coins["SOL"].PriceUSDT
+	p := &model.Proposal{Coin: "SOL", Action: "BUY", EntryUSDT: price, StopUSDT: price * 0.95, TargetUSDT: price * 1.10, SizeINR: 5000}
+	if f.complianceMonitor(p, snap, f.ledger, map[string]string{}, nil) || !strings.Contains(p.StatusReason, "delist") {
+		t.Errorf("a coin Binance is delisting must not be bought: %q", p.StatusReason)
+	}
+}
+
+// correlatedSnapshot has BTC and ETH moving together (β 1) and SOL apart.
+func correlatedSnapshot() *market.Snapshot {
+	snap := testSnapshot()
+	snap.Coins["ETH"] = coinFrom(trend(300, 0.0005, 0.006, 5), "ETH")
+	return snap
+}
+
+func TestApprovedSellFreesStressForAPairedBuy(t *testing.T) {
+	f := newTestFirm(t)
+	f.cfg.MaxStressLossPct = 5
+	snap := correlatedSnapshot()
+	f.ledger.Positions["ETH"] = &model.Position{Coin: "ETH", Qty: 1, ValueINR: 45000, LastUSDT: snap.Coins["ETH"].PriceUSDT}
+	f.ledger.Cash -= 45000
+	btc := snap.Coins["BTC"].PriceUSDT
+	buy := func() *model.Proposal {
+		p := &model.Proposal{Coin: "BTC", Action: "BUY", EntryUSDT: btc, StopUSDT: btc * 0.95, TargetUSDT: btc * 1.10, WinProb: 0.5, SizeINR: 20000, CreatedAt: time.Now()}
+		computeEconomics(p)
+		return p
+	}
+	if p := buy(); f.riskEngine(p, snap, f.ledger, map[string]float64{}, 0) && p.CurrentINR >= 20000 {
+		t.Fatalf("₹45,000 of ETH (β 1) is 4.5%% stress, so a full ₹20,000 BTC buy must be cut or refused under a 5%% limit (₹%.0f)", p.CurrentINR)
+	}
+	if p := buy(); !f.riskEngine(p, snap, f.ledger, map[string]float64{"ETH": -45000}, 1) || p.CurrentINR < 20000-1 {
+		t.Fatalf("an approved full ETH exit frees its stress for the buy: ₹%.0f %q", p.CurrentINR, p.StatusReason)
+	}
+}
+
+func TestAllocatorRanksByTheBindingResourceAndFits(t *testing.T) {
+	f := newTestFirm(t)
+	f.cfg.MaxStressLossPct = 2
+	snap := correlatedSnapshot()
+	f.ledger.Positions["SOL"] = &model.Position{Coin: "SOL", Qty: 1, ValueINR: 1, LastUSDT: snap.Coins["SOL"].PriceUSDT}
+	r := &cycleRun{f: f, ctx: context.Background(), c: &model.Cycle{ID: 1}, snap: snap, sheets: map[string]*model.MathSheet{}, forecasts: map[string]*model.Forecast{}}
+	sizing := map[string]*model.SizingRef{}
+	for coin, ev := range map[string]float64{"ETH": 0.4, "BTC": 1.2} {
+		px := snap.Coins[coin].PriceUSDT
+		r.forecasts[coin] = &model.Forecast{Coin: coin, EntryUSDT: px, StopUSDT: px * 0.95, TargetUSDT: px * 1.1, SizeMultiple: 1, Consensus: model.OutcomeProbs{EVPct: ev}}
+		r.sheets[coin] = &model.MathSheet{Coin: coin, EntryUSDT: px, StopUSDT: px * 0.95, TargetUSDT: px * 1.1, OpportunityScore: ev}
+		sizing[coin] = &model.SizingRef{RecommendedINR: 15000}
+	}
+	plan := r.allocate([]string{"ETH", "BTC"}, sizing)
+	if len(plan.Lines) != 2 || plan.Lines[0].Coin != "BTC" || plan.Lines[0].Rank != 1 {
+		t.Fatalf("same β, so BTC's higher EV must rank first: %+v", plan.Lines)
+	}
+	pending := map[string]float64{}
+	for _, ln := range plan.Lines {
+		if ln.AllocatedINR > ln.PlannedINR+1 {
+			t.Errorf("%s allocated ₹%.0f above its planned ₹%.0f", ln.Coin, ln.AllocatedINR, ln.PlannedINR)
+		}
+		pending[ln.Coin] += ln.AllocatedINR
+	}
+	if ri := f.riskImpact(&model.Proposal{Coin: "BTC", Action: "BUY"}, 0, snap, f.ledger, pending); ri.StressBTC10Pct > 2+0.01 {
+		t.Errorf("the allocation breaches the 2%% stress limit: %.2f%%", ri.StressBTC10Pct)
+	}
+	if plan.Lines[1].AllocatedINR >= plan.Lines[1].PlannedINR {
+		t.Errorf("₹30,000 at β 1 is 3%% stress, so under a 2%% limit the second candidate must be squeezed: %+v", plan.Lines[1])
+	}
+}
+
+func TestOfficersReportToEveryManagerAbove(t *testing.T) {
+	f := newTestFirm(t)
+	f.reportUp("risk_allocator", 1, "Risk allocation plan", "plan", "")
+	f.reportUp("positioning_officer", 1, "Derivatives positioning", "flags", "")
+	got := map[string][]string{}
+	ms, _ := f.store.ListMemos(store.MemoFilter{Limit: 50})
+	for _, m := range ms {
+		got[m.From] = append(got[m.From], m.To)
+	}
+	sort.Strings(got["risk_allocator"])
+	sort.Strings(got["positioning_officer"])
+	if strings.Join(got["risk_allocator"], ",") != "board,ceo,cio,desk_head" || strings.Join(got["positioning_officer"], ",") != "board,ceo,cio" {
+		t.Errorf("reports up the chain (the direct manager gets the officer's own memo): %v", got)
+	}
+	for i := 0; i < 12; i++ {
+		f.memo(1, "risk_allocator", "ceo", "memo", "Risk allocation plan", fmt.Sprintf("plan %d", i), "", "")
+	}
+	f.memo(1, "cio", "ceo", "memo", "Desk update", "important", "", "")
+	inbox := fmt.Sprint(f.inboxView("ceo"))
+	if !strings.Contains(inbox, "important") || strings.Count(inbox, "Risk allocation plan") != 1 {
+		t.Errorf("the inbox keeps one memo per officer report and never loses other mail: %s", inbox)
+	}
+}
+
+func TestSwapsAreSizedInTheBindingResource(t *testing.T) {
+	f := newTestFirm(t)
+	f.cfg.MaxStressLossPct = 5
+	snap := correlatedSnapshot()
+	// ETH (β 1) fills the stress budget with a weak hold; BTC (β 1) is the better candidate.
+	f.ledger.Positions["ETH"] = &model.Position{Coin: "ETH", Qty: 1, ValueINR: 49000, LastUSDT: snap.Coins["ETH"].PriceUSDT}
+	f.ledger.Cash -= 49000
+	r := &cycleRun{f: f, ctx: context.Background(), c: &model.Cycle{ID: 1}, snap: snap, held: []string{"ETH"}, sheets: map[string]*model.MathSheet{}, forecasts: map[string]*model.Forecast{}}
+	px := snap.Coins["BTC"].PriceUSDT
+	r.forecasts["BTC"] = &model.Forecast{Coin: "BTC", EntryUSDT: px, StopUSDT: px * 0.95, TargetUSDT: px * 1.1, SizeMultiple: 1, Consensus: model.OutcomeProbs{EVPct: 1.5}}
+	r.sheets["BTC"] = &model.MathSheet{Coin: "BTC", EntryUSDT: px, StopUSDT: px * 0.95, OpportunityScore: 1.5}
+	r.forecasts["ETH"] = &model.Forecast{Coin: "ETH", Held: true, Consensus: model.OutcomeProbs{EVPct: 0.1}}
+	plan := r.allocate([]string{"BTC"}, map[string]*model.SizingRef{"BTC": {RecommendedINR: 20000}})
+	if plan.Binding != "stress" || len(plan.Swaps) != 1 {
+		t.Fatalf("stress binds and selling the weak ETH hold should fund BTC: binding %s, swaps %+v", plan.Binding, plan.Swaps)
+	}
+	sw := plan.Swaps[0]
+	if sw.Sell != "ETH" || sw.BuyINR > sw.SellValueINR*1.05 || sw.GainINR <= 0 {
+		t.Errorf("at equal β a swap frees about as much as it buys, and gains: %+v", sw)
 	}
 }

@@ -253,6 +253,9 @@ func (f *Firm) decisionFacts(p *model.Proposal) map[string]any {
 	if p.Learn != nil {
 		d["learner_at_entry"] = p.Learn
 	}
+	if p.Positioning != nil {
+		d["derivatives_positioning_at_entry"] = p.Positioning
+	}
 	return d
 }
 

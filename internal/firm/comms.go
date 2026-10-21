@@ -25,6 +25,9 @@ func (f *Firm) brief(p *Pack, a *Agent, cycle int64, focus []string) {
 	p.Add(ScopeLessons, "Lessons learned from past trades", func() any { return f.lessonsView(8) })
 	p.Add(ScopeLearningDigest, "What the firm is learning: recovery mode and the latest loss audit", func() any { return f.learningDigest() })
 	p.Add(ScopeLossAudit, "Loss audit, recovery plan, outcome learner and approver track records", func() any { return f.learningBrief(a.ID) })
+	p.Add(ScopeMarketPositioning, "Derivatives positioning (Positioning Officer)", func() any { return f.positioningView(focus) })
+	p.Add(ScopeMarketNews, "News & incidents (News & Incident Officer)", func() any { return f.newsView(focus) })
+	p.Add(ScopeRiskAllocation, "Risk allocation plan (Portfolio Risk Allocator)", func() any { return f.allocationView() })
 	if !p.Add(ScopeBook, "Portfolio book", func() any { return f.bookView() }) {
 		p.Add(ScopeHoldings, "Current holdings", func() any { return f.holdingsView() })
 	}
@@ -135,12 +138,16 @@ func (f *Firm) directivesView(cycle int64) any {
 }
 
 func (f *Firm) inboxView(agent string) any {
-	ms, _ := f.store.ListMemos(store.MemoFilter{To: agent, Limit: 8})
+	// Officers report every cycle, so only the latest memo per sender and
+	// subject is shown: their reports never push other mail out.
+	ms, _ := f.store.ListMemos(store.MemoFilter{To: agent, Limit: 60})
 	var out []map[string]string
+	seen := map[string]bool{}
 	for _, m := range ms {
-		if time.Since(m.TS) > 72*time.Hour {
+		if time.Since(m.TS) > 72*time.Hour || seen[m.From+"|"+m.Subject] || len(out) >= 8 {
 			continue
 		}
+		seen[m.From+"|"+m.Subject] = true
 		out = append(out, map[string]string{"from": f.agentName(m.From), "kind": m.Kind, "when": m.TS.In(ist).Format("02 Jan 15:04"), "subject": m.Subject, "body": truncate(m.Body, 500)})
 	}
 	if len(out) == 0 {

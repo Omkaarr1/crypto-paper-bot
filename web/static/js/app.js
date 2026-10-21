@@ -14,6 +14,7 @@ const NAV = [
     ["panel", "Forecast Panel", "target"],
     ["approvals", "Approvals", "checkCircle"],
     ["learning", "Learning & Recovery", "brain"],
+    ["officers", "Reporting Officers", "eye"],
     ["portfolio", "Portfolio", "wallet"],
     ["transactions", "Transactions", "list"],
     ["market", "Market", "chart"],

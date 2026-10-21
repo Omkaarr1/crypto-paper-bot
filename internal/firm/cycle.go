@@ -20,6 +20,7 @@ type stageDef struct{ Key, Name, Dept, Lead string }
 var stageDefs = []stageDef{
 	{"market_data", "Market Data", "technology", "market_data_engineer"},
 	{"learning", "Loss Audit & Learning", "risk", "loss_auditor"},
+	{"intel", "Reporting Officers", "research", "news_officer"},
 	{"screening", "Quant Screen", "quant", "signal_engine"},
 	{"research", "Research & Forecast Panel", "research", "head_research"},
 	{"consensus", "Consensus & Confirmation", "research", "forecast_aggregator"},
@@ -202,6 +203,11 @@ type cycleRun struct {
 	recovery  *recoveryPlan
 	approvers []approverRecord
 	auditDone chan struct{}
+
+	positioning map[string]*model.Positioning
+	alloc       *allocPlan
+	posDone     chan struct{}
+	newsDone    chan struct{}
 }
 
 // sysStage maps deterministic agents to the stage they work in, so their
@@ -215,6 +221,7 @@ var sysStage = map[string]string{
 	"head_people": "reporting", "forecast_aggregator": "consensus", "confirmation_engine": "consensus",
 	"calibration_analyst": "settlement", "systematic_trader": "portfolio",
 	"trade_learner": "learning", "recovery_decider": "learning",
+	"positioning_officer": "intel", "risk_allocator": "portfolio",
 }
 
 // touch records that agent took part in the stage with key (or the stage
@@ -331,21 +338,26 @@ func (f *Firm) runCycle(ctx context.Context, trigger string) {
 	r.publish()
 
 	steps := []func(*model.StageRecord) (string, any, error){
-		r.marketData, nil, r.screening, r.research, r.consensus, r.synthesis, r.math, r.portfolio,
+		r.marketData, nil, nil, r.screening, r.research, r.consensus, r.synthesis, r.math, r.portfolio,
 		r.risk, r.approval, r.execution, r.settlement, r.followups, r.reporting,
 	}
 	// Stages in the same group run concurrently: the research notes and the
-	// math desk do not depend on each other. The learning stage (1) runs
-	// alongside everything up to portfolio construction.
-	groups := [][]int{{0}, {1}, {2}, {3}, {4}, {5, 6}, {7}, {8}, {9}, {10}, {11}, {12}, {13}}
+	// math desk do not depend on each other. The learning stage (1) and the
+	// reporting officers (2) run in the background alongside everything up to
+	// portfolio construction.
+	groups := [][]int{{0}, {1}, {2}, {3}, {4}, {5}, {6, 7}, {8}, {9}, {10}, {11}, {12}, {13}, {14}}
 	status := "completed"
 	for _, g := range groups {
 		if ctx.Err() != nil {
 			status = "aborted"
 			break
 		}
-		if stageDefs[g[0]].Key == "learning" {
+		switch stageDefs[g[0]].Key {
+		case "learning":
 			r.startLearning(g[0])
+			continue
+		case "intel":
+			r.startIntel(g[0])
 			continue
 		}
 		fns := make([]func(*model.StageRecord) (string, any, error), len(g))
@@ -702,6 +714,7 @@ func (r *cycleRun) research(st *model.StageRecord) (string, any, error) {
 	}
 	team = append(team, "quant_researcher")
 	coins := r.candidates
+	r.wait(r.posDone, 45*time.Second, "Positioning report")
 	var mu sync.Mutex
 	var firstErr error
 	parallel(team, func(id string) {
@@ -963,6 +976,7 @@ func (r *cycleRun) portfolio(st *model.StageRecord) (string, any, error) {
 		<-r.paDone
 	}
 	r.waitAudit(3 * time.Minute)
+	r.wait(r.newsDone, 3*time.Minute, "News report")
 
 	sizing := map[string]*model.SizingRef{}
 	learned := map[string]*model.LearnScore{}
@@ -981,9 +995,12 @@ func (r *cycleRun) portfolio(st *model.StageRecord) (string, any, error) {
 			sizing[c] = sz
 		}
 	}
-	addLine := ""
+	if len(sizing) > 0 {
+		r.riskAllocator(buyCoins, sizing)
+	}
+	addLine := "\n- The Risk Allocator's plan (in your briefing) ranks the ideas and adds by expected rupees per rupee of stress and sizes each to fit the remaining stress, VaR, exposure, cash and slots. Follow its order and sizes unless you give a specific reason, and propose its swaps when they gain (SELL the holding, BUY the candidate): an approved sell's freed capacity counts for the buy in the same cycle." + f.delistNote()
 	if len(addNotes) > 0 {
-		addLine = "\n- Holdings whose add qualifies this cycle exactly as a new buy would (consensus EV, confirmations and panel gate): " + strings.Join(addNotes, "; ") + ". Propose an add as a BUY of the held coin at its consensus entry, stop and target, sized calculator × size multiple, and rank it with the new ideas by expected rupees. When there are no new ideas, the adds are this cycle's positive-EV trades."
+		addLine += "\n- Holdings whose add qualifies this cycle exactly as a new buy would (consensus EV, confirmations and panel gate): " + strings.Join(addNotes, "; ") + ". Propose an add as a BUY of the held coin at its consensus entry, stop and target, sized calculator × size multiple, and rank it with the new ideas by expected rupees. When there are no new ideas, the adds are this cycle's positive-EV trades."
 	}
 
 	var pm pmOut
@@ -1062,6 +1079,7 @@ Rules (hard limits are enforced automatically afterwards, so stay within them):
 			}
 			p.Sizing = f.sizingRef(l.Equity(), r.snap.USDTINR, p.EntryUSDT, p.StopUSDT, hk, p.Math.DailyVolPct, p.Math.VaR95Pct)
 			p.Learn = r.decide(p.Sizing, coin, "pm", houseEV(p), p.RewardRisk, stopPctOf(p)*100, p.Math)
+			p.Positioning = r.positioningOf(coin)
 			p.Sizing.ProposedINR = p.SizeINR
 		} else {
 			p.Research = r.researchCase(coin, cd.PriceUSDT)
@@ -1119,7 +1137,18 @@ func (r *cycleRun) risk(st *model.StageRecord) (string, any, error) {
 	f := r.f
 	r.refreshMarket(proposalCoins(r.proposals))
 	l := f.book()
-	sort.SliceStable(r.proposals, func(i, j int) bool { return r.proposals[i].Action == "SELL" && r.proposals[j].Action != "SELL" })
+	// Sells first (their freed capacity funds buys), then buys in the Risk
+	// Allocator's order, so the scarce capacity goes to the best first.
+	rank := func(p *model.Proposal) int {
+		if p.Action == "SELL" {
+			return -1
+		}
+		if ln := r.allocFor(p.Coin); ln != nil {
+			return ln.Rank
+		}
+		return 1 << 20
+	}
+	sort.SliceStable(r.proposals, func(i, j int) bool { return rank(r.proposals[i]) < rank(r.proposals[j]) })
 	pending := map[string]float64{}
 	freed := 0
 	cycleCoins := map[string]string{}
@@ -1170,8 +1199,11 @@ func (r *cycleRun) risk(st *model.StageRecord) (string, any, error) {
 		if ok && p.Action == "BUY" {
 			pending[p.Coin] += p.CurrentINR
 		}
-		if ok && p.Action == "SELL" && p.SellFraction >= 0.999 {
-			freed++
+		if ok && p.Action == "SELL" {
+			pending[p.Coin] -= p.CurrentINR
+			if p.SellFraction >= 0.999 {
+				freed++
+			}
 		}
 		if !ok {
 			r.c.Stats.Rejected++
@@ -1318,6 +1350,9 @@ func proposalPackets(ps []*model.Proposal, withChain bool) []map[string]any {
 			}
 			if p.Sizing != nil {
 				m["sizing_calculator"] = p.Sizing
+			}
+			if p.Positioning != nil {
+				m["derivatives_positioning"] = p.Positioning
 			}
 			if p.Learn != nil {
 				m["learning"] = map[string]any{"house_expected_r": p.Learn.ExpectedR, "learned_residual_r": p.Learn.ResidualR, "sd_r": p.Learn.SDR,
@@ -1586,7 +1621,17 @@ func (r *cycleRun) execution(st *model.StageRecord) (string, any, error) {
 		syms = append(syms, f.mkt.Symbol(p.Coin))
 	}
 	livePx, _ := f.mkt.Prices(r.ctx, syms)
+	sellsChecked, sellMissed := false, false
 	for _, p := range approved {
+		// Sells run first. A buy may have counted on an approved sell's freed
+		// stress, VaR and cash, so if any sell did not execute every buy is
+		// re-checked against the live book.
+		if p.Action == "BUY" && !sellsChecked {
+			sellsChecked = true
+			for _, q := range approved {
+				sellMissed = sellMissed || (q.Action == "SELL" && q.Status != "executed")
+			}
+		}
 		live := livePx[f.mkt.Symbol(p.Coin)]
 		if live <= 0 {
 			live = decisionPrice(p, r.snap)
@@ -1614,6 +1659,17 @@ func (r *cycleRun) execution(st *model.StageRecord) (string, any, error) {
 			f.log("warn", "trade", "execution_engine", r.c.ID, fmt.Sprintf("Proposal #%d (%s %s) not executed: %s", p.ID, p.Action, p.Coin, why), map[string]any{"proposal_id": p.ID})
 			parts = append(parts, fmt.Sprintf("#%d %s %s → expired", p.ID, p.Action, p.Coin))
 			continue
+		}
+		if sellMissed && p.Action == "BUY" {
+			if ri := f.riskImpact(p, p.FinalINR, r.snap, f.book(), nil); ri.BookVaRAfterPct > f.cfg.MaxPortfolioVaRPct || ri.StressBTC10Pct > f.cfg.MaxStressLossPct {
+				why := fmt.Sprintf("book VaR95 %.2f%% (limit %.1f%%) or BTC −10%% stress %.2f%% (limit %.1f%%) on the live book: the sell this buy counted on did not execute", ri.BookVaRAfterPct, f.cfg.MaxPortfolioVaRPct, ri.StressBTC10Pct, f.cfg.MaxStressLossPct)
+				p.Status, p.StatusReason = "expired", "Risk limit at fill: "+why
+				f.store.SaveProposal(p)
+				f.bus.Publish("proposal", p)
+				f.log("warn", "trade", "execution_engine", r.c.ID, fmt.Sprintf("Proposal #%d (%s %s) not executed: %s", p.ID, p.Action, p.Coin, why), map[string]any{"proposal_id": p.ID})
+				parts = append(parts, fmt.Sprintf("#%d %s %s → expired", p.ID, p.Action, p.Coin))
+				continue
+			}
 		}
 		pl := plans[p.ID]
 		if pl.Style == "" {
@@ -2110,6 +2166,7 @@ func (r *cycleRun) systematicSleeve(seen map[string]bool) {
 			Status: "proposed", Checks: []model.Check{}, Approvals: []model.Approval{}, RiskNotes: []string{}, ForecastID: fc.ID, WinProb: fc.Consensus.PTarget}
 		p.Math = m
 		p.Learn = learn
+		p.Positioning = r.positioningOf(c)
 		cons := fc.Consensus
 		p.Consensus = &cons
 		computeEconomics(p)
@@ -2155,3 +2212,14 @@ func (r *cycleRun) halfKelly(coin string, m *model.MathSheet) float64 {
 }
 
 func sameLevels(a, b float64) bool { return a > 0 && b > 0 && math.Abs(a/b-1) < 0.002 }
+
+// positioningOf is a copy of the Positioning Officer's data for a coin.
+func (r *cycleRun) positioningOf(coin string) *model.Positioning {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if p := r.positioning[coin]; p != nil {
+		cp := *p
+		return &cp
+	}
+	return nil
+}

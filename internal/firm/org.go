@@ -172,40 +172,43 @@ func (o *Org) States() map[string]AgentState {
 // Data scopes. Every piece of information handed to an agent is tagged with
 // one of these and passes through the access gate.
 const (
-	ScopeMarketOverview  = "market.overview"
-	ScopeMarketSnapshot  = "market.snapshot"
-	ScopeMarketOrderbook = "market.orderbook"
-	ScopeQuantScreen     = "quant.screen"
-	ScopeCorrelations    = "quant.correlations"
-	ScopeMathSheets      = "quant.math"
-	ScopeResearchViews   = "research.views"
-	ScopeSynthesis       = "research.synthesis"
-	ScopeConsensus       = "forecast.consensus"
-	ScopeForecastBrief   = "forecast.brief"
-	ScopeHoldings        = "portfolio.holdings"
-	ScopeBook            = "portfolio.book"
-	ScopePortfolioReview = "portfolio.analysis"
-	ScopeRiskLimits      = "risk.limits"
-	ScopeProposals       = "proposals"
-	ScopeRiskAssessments = "risk.assessments"
-	ScopeApprovalChain   = "approvals.chain"
-	ScopeApprovedOrders  = "orders.approved"
-	ScopeOpsRecords      = "ops.records"
-	ScopeTradeHistory    = "history.trades"
-	ScopePerformance     = "history.performance"
-	ScopeDecisionHistory = "history.decisions"
-	ScopeForecastHistory = "history.forecasts"
-	ScopeLessons         = "lessons"
-	ScopeFirmReports     = "reports.firm"
-	ScopeAuditTrail      = "audit.trail"
-	ScopeTradeDossier    = "trade.dossier"
-	ScopeBulletin        = "firm.bulletin"
-	ScopeDirectives      = "firm.directives"
-	ScopeInbox           = "comms.inbox"
-	ScopeTeamDigest      = "team.digest"
-	ScopeLearningDigest  = "learning.digest"
-	ScopeLossAudit       = "learning.audit"
-	ScopeLossForensics   = "learning.forensics"
+	ScopeMarketOverview    = "market.overview"
+	ScopeMarketSnapshot    = "market.snapshot"
+	ScopeMarketOrderbook   = "market.orderbook"
+	ScopeQuantScreen       = "quant.screen"
+	ScopeCorrelations      = "quant.correlations"
+	ScopeMathSheets        = "quant.math"
+	ScopeResearchViews     = "research.views"
+	ScopeSynthesis         = "research.synthesis"
+	ScopeConsensus         = "forecast.consensus"
+	ScopeForecastBrief     = "forecast.brief"
+	ScopeHoldings          = "portfolio.holdings"
+	ScopeBook              = "portfolio.book"
+	ScopePortfolioReview   = "portfolio.analysis"
+	ScopeRiskLimits        = "risk.limits"
+	ScopeProposals         = "proposals"
+	ScopeRiskAssessments   = "risk.assessments"
+	ScopeApprovalChain     = "approvals.chain"
+	ScopeApprovedOrders    = "orders.approved"
+	ScopeOpsRecords        = "ops.records"
+	ScopeTradeHistory      = "history.trades"
+	ScopePerformance       = "history.performance"
+	ScopeDecisionHistory   = "history.decisions"
+	ScopeForecastHistory   = "history.forecasts"
+	ScopeLessons           = "lessons"
+	ScopeFirmReports       = "reports.firm"
+	ScopeAuditTrail        = "audit.trail"
+	ScopeTradeDossier      = "trade.dossier"
+	ScopeBulletin          = "firm.bulletin"
+	ScopeDirectives        = "firm.directives"
+	ScopeInbox             = "comms.inbox"
+	ScopeTeamDigest        = "team.digest"
+	ScopeLearningDigest    = "learning.digest"
+	ScopeLossAudit         = "learning.audit"
+	ScopeLossForensics     = "learning.forensics"
+	ScopeMarketPositioning = "market.positioning"
+	ScopeMarketNews        = "market.news"
+	ScopeRiskAllocation    = "portfolio.allocation"
 )
 
 // ScopeInfo describes a data scope for the access-control page.
@@ -250,6 +253,9 @@ var ScopeCatalog = []ScopeInfo{
 	{ScopeTradeDossier, "Trade dossier", "Everything recorded about one closed trade, for post-trade review.", "restricted"},
 	{ScopeLearningDigest, "Learning digest", "What the firm is learning: the Recovery Decider's mode and size scale, and what the latest loss audit found and how it is being fixed.", "internal"},
 	{ScopeLossAudit, "Loss audit & learning", "The Loss Auditor's full findings, the recovery plan, the outcome learner's weights and every approver's track record.", "restricted"},
+	{ScopeMarketPositioning, "Derivatives positioning", "The Positioning Officer's futures data per coin: funding, premium, open interest, long/short ratio, taker flow and flags.", "internal"},
+	{ScopeMarketNews, "News & incidents", "The News Officer's report on headlines and Binance announcements, and Binance's spot delistings.", "internal"},
+	{ScopeRiskAllocation, "Risk allocation plan", "The Risk Allocator's ranking of ideas and adds by expected rupees per rupee of stress, their fitted sizes and the swaps that would gain.", "restricted"},
 	{ScopeLossForensics, "Loss forensics", "The forensic record of losing trades and positions: decision-time evidence, price paths, exits and cost attribution.", "restricted"},
 }
 
@@ -326,28 +332,32 @@ func newOrg(modelDefault, modelFinal, effort string, headcount map[string]int) *
 			Description:      "Oversees leadership, financial health and material risks. Does not approve individual trades.",
 			Responsibilities: []string{"Review strategy, performance and risk governance", "Oversee internal control and audit findings", "Issue resolutions to the CEO"},
 			Guidance:         "Write as a governing body: hold leadership accountable, focus on drawdown, control weaknesses and whether risk-taking is within appetite.",
-			Scopes:           []string{ScopeLossAudit, ScopeMarketOverview, ScopeBook, ScopePerformance, ScopeDecisionHistory, ScopeFirmReports, ScopeAuditTrail, ScopeRiskLimits, ScopeTeamDigest}}),
+			Scopes:           []string{ScopeRiskAllocation, ScopeMarketNews, ScopeMarketPositioning, ScopeLossAudit, ScopeMarketOverview, ScopeBook, ScopePerformance, ScopeDecisionHistory, ScopeFirmReports, ScopeAuditTrail, ScopeRiskLimits, ScopeTeamDigest}}),
 		llm(Agent{ID: "ceo", Name: "Chief Executive Officer", Title: "CEO", Dept: "governance", ReportsTo: "board",
 			Description:      "Sets the firm's direction, supervises the executive team and is accountable for the enterprise.",
 			Responsibilities: []string{"Set overall business direction and priorities", "Resolve conflicts between departments", "Write the CEO letter and issue directives to the whole firm"},
 			Guidance:         "Your priorities are broadcast to every agent as standing directives, so make them concrete and actionable.",
-			Scopes:           []string{ScopeLossAudit, ScopeMarketOverview, ScopeBook, ScopePerformance, ScopeDecisionHistory, ScopeFirmReports, ScopeRiskLimits, ScopeTeamDigest}}),
+			Scopes:           []string{ScopeRiskAllocation, ScopeMarketNews, ScopeMarketPositioning, ScopeLossAudit, ScopeMarketOverview, ScopeBook, ScopePerformance, ScopeDecisionHistory, ScopeFirmReports, ScopeRiskLimits, ScopeTeamDigest}}),
 
 		// Investment management
 		llm(Agent{ID: "cio", Name: "Chief Investment Officer", Title: "CIO · Investment Committee Chair", Dept: "investment", ReportsTo: "ceo", Approver: true, FinalDecision: true,
 			Description:      "Allocates capital and makes the final money decision on every trade after the approval chain.",
 			Responsibilities: []string{"Final approval, modification or rejection of every money decision", "Compare opportunity, diversification and risk usage", "Avoid allocating capital solely on recent returns"},
 			Guidance:         "You are the last line before capital moves and you are paid on profit. Approve trades whose expected value after costs is positive and that sit within the limits; reduce size when conviction is lower rather than rejecting. Reject only negative-EV trades or genuine control concerns. Every rejected positive-EV trade is profit forgone. You may reduce size but never increase it.",
-			Scopes:           []string{ScopeLossAudit, ScopeMathSheets, ScopeMarketOverview, ScopeMarketSnapshot, ScopeSynthesis, ScopeConsensus, ScopeBook, ScopePortfolioReview, ScopeRiskLimits, ScopeProposals, ScopeRiskAssessments, ScopeApprovalChain, ScopePerformance, ScopeDecisionHistory, ScopeForecastHistory, ScopeTeamDigest}}),
+			Scopes:           []string{ScopeRiskAllocation, ScopeMarketNews, ScopeMarketPositioning, ScopeLossAudit, ScopeMathSheets, ScopeMarketOverview, ScopeMarketSnapshot, ScopeSynthesis, ScopeConsensus, ScopeBook, ScopePortfolioReview, ScopeRiskLimits, ScopeProposals, ScopeRiskAssessments, ScopeApprovalChain, ScopePerformance, ScopeDecisionHistory, ScopeForecastHistory, ScopeTeamDigest}}),
 		llm(Agent{ID: "desk_head", Name: "Head of Strategy", Title: "Desk Head", Dept: "investment", ReportsTo: "cio", Approver: true,
 			Description:      "Leads the trading desk, maximises desk P&L within the mandate and is one of the independent approvers.",
 			Responsibilities: []string{"Check each proposal fits the desk mandate and strategy", "Review P&L, drawdown and risk usage", "Escalate unusual performance"},
-			Scopes:           []string{ScopeLossAudit, ScopeMathSheets, ScopeMarketOverview, ScopeMarketSnapshot, ScopeSynthesis, ScopeConsensus, ScopeBook, ScopeRiskLimits, ScopeProposals, ScopeRiskAssessments, ScopeDecisionHistory, ScopeTeamDigest}}),
+			Scopes:           []string{ScopeRiskAllocation, ScopeMarketNews, ScopeMarketPositioning, ScopeLossAudit, ScopeMathSheets, ScopeMarketOverview, ScopeMarketSnapshot, ScopeSynthesis, ScopeConsensus, ScopeBook, ScopeRiskLimits, ScopeProposals, ScopeRiskAssessments, ScopeDecisionHistory, ScopeTeamDigest}}),
 		llm(Agent{ID: "pm", Name: "Portfolio Manager", Title: "Portfolio Manager", Dept: "investment", ReportsTo: "desk_head",
 			Description:      "Decides which opportunities to pursue and proposes entries, exits, sizes, stops and targets.",
 			Responsibilities: []string{"Evaluate expected return against potential loss", "Set entry, stop, target and size within the mandate", "Consider how each trade affects the whole portfolio", "Reduce or exit positions when the thesis breaks"},
 			Guidance:         "You run money to make money. Start from the math desk's optimised levels (the stop/target with the best historical and simulated expected value) and the sizing calculator (quantity = risk budget ÷ loss per unit). Propose every idea whose expected value after fees is positive and that fits the limits; size by conviction and the calculator. If you pass on a positive-EV idea you must say exactly why its EV estimate is wrong.",
-			Scopes:           []string{ScopeLossAudit, ScopeMathSheets, ScopeMarketOverview, ScopeMarketSnapshot, ScopeSynthesis, ScopeConsensus, ScopeBook, ScopePortfolioReview, ScopeRiskLimits, ScopeDecisionHistory, ScopeTeamDigest}}),
+			Scopes:           []string{ScopeRiskAllocation, ScopeMarketNews, ScopeMarketPositioning, ScopeLossAudit, ScopeMathSheets, ScopeMarketOverview, ScopeMarketSnapshot, ScopeSynthesis, ScopeConsensus, ScopeBook, ScopePortfolioReview, ScopeRiskLimits, ScopeDecisionHistory, ScopeTeamDigest}}),
+		sys(Agent{ID: "risk_allocator", Name: "Portfolio Risk Allocator", Title: "Risk Budget Allocation Officer", Dept: "investment", ReportsTo: "pm",
+			Description:      "Hands the firm's scarce risk capacity (BTC −10% stress, VaR, exposure, cash and slots) to the ideas and adds with the most expected rupees per rupee of stress, sizes each to fit, and finds the swaps out of weaker holdings that would gain. Reports to every manager above it.",
+			Responsibilities: []string{"Rank buy candidates by expected rupees per rupee of stress", "Size each to fit the remaining stress, VaR, exposure, cash and slots", "Propose swaps that beat a holding's expected rupees plus the exit cost"},
+			Scopes:           []string{ScopeBook, ScopeRiskLimits, ScopeConsensus, ScopeMathSheets, ScopeCorrelations, ScopeRiskAllocation}}),
 		llm(Agent{ID: "portfolio_analyst", Name: "Portfolio Analyst", Title: "Portfolio Analyst", Dept: "investment", ReportsTo: "pm",
 			Description:      "Analyses concentration, correlation and how proposed ideas would change the portfolio.",
 			Responsibilities: []string{"Calculate concentration and correlation exposure", "Suggest maximum allocation per idea", "Investigate unexpected portfolio behaviour"},
@@ -358,31 +368,40 @@ func newOrg(modelDefault, modelFinal, effort string, headcount map[string]int) *
 			Description:      "Pools the analysts' independent forecasts in log-odds space, weighted by each forecaster's measured accuracy and blended with the statistical base rate, into one consistent three-outcome expected value.",
 			Responsibilities: []string{"Pool independent forecasts (weighted log-odds)", "Blend with the math desk's base rate", "Rank coins by consensus expected value and select ideas"},
 			Scopes:           []string{ScopeForecastBrief, ScopeConsensus, ScopeForecastHistory}}),
+		sys(Agent{ID: "positioning_officer", Name: "Derivatives Positioning Officer", Title: "Futures Positioning Reporting Officer", Dept: "research", ReportsTo: "head_research",
+			Description:      "Reads the futures market for every coin the firm trades or holds: funding rates, perpetual premium, open interest, the long/short account ratio and taker flow, and flags crowded longs, crowded shorts and deleveraging. Runs alongside screening and reports to every manager above it.",
+			Responsibilities: []string{"Fetch Binance perpetual-futures positioning for every coin", "Flag hot carry, crowded longs, crowded shorts, deleveraging and one-sided taker flow", "Report to the Head of Research, the CIO, the CEO and the Board"},
+			Scopes:           []string{ScopeMarketSnapshot, ScopeMarketPositioning}}),
+		llm(Agent{ID: "news_officer", Name: "News & Incident Officer", Title: "News & Incident Reporting Officer", Dept: "research", ReportsTo: "head_research",
+			Description:      "Reads the crypto press and Binance's announcements every cycle and reports the events that can move or impair the firm's coins: exploits, delistings, regulatory action, unlocks, listings. Runs alongside research and reports to every manager above it.",
+			Responsibilities: []string{"Read the last 24 hours of crypto headlines and Binance's announcements", "Report coin events with severity and the action they call for", "Keep Binance's spot delisting list current (it blocks new buys automatically)"},
+			Guidance:         "Report only what a headline states, about a coin it is clearly about. Most cycles most coins have no news: an empty list is the right answer then.",
+			Scopes:           []string{ScopeMarketNews, ScopeMarketOverview, ScopeHoldings}}),
 		llm(Agent{ID: "head_research", Name: "Head of Research", Title: "Head of Research", Dept: "research", ReportsTo: "cio",
 			Description:      "Sets research standards and writes the research note (thesis, target, evidence) for each idea the forecast consensus selects.",
 			Responsibilities: []string{"Review analyst theses and separate facts from opinion", "Write the research note for each idea selected by the forecast consensus", "Flag held positions whose thesis has weakened"},
 			Guidance:         "The forecast consensus has already selected the ideas by expected value. Write a tight research note for each: thesis, a realistic price target with evidence, invalidation. Review every held coin. Be specific and quantitative.",
-			Scopes:           []string{ScopeLossAudit, ScopeForecastBrief, ScopeConsensus, ScopeMarketOverview, ScopeMarketSnapshot, ScopeQuantScreen, ScopeResearchViews, ScopeHoldings, ScopeForecastHistory, ScopeTeamDigest}}),
+			Scopes:           []string{ScopeMarketNews, ScopeMarketPositioning, ScopeLossAudit, ScopeForecastBrief, ScopeConsensus, ScopeMarketOverview, ScopeMarketSnapshot, ScopeQuantScreen, ScopeResearchViews, ScopeHoldings, ScopeForecastHistory, ScopeTeamDigest}}),
 	}
 	agents = append(agents, team(Agent{ID: "technical_analyst", Name: "Technical Analyst", Title: "Technical Analyst", Dept: "research", ReportsTo: "head_research",
 		Description:      "Studies trend, momentum and price structure across timeframes.",
 		Responsibilities: []string{"Read trend from EMAs on 1h and 4h", "Assess momentum (RSI, MACD) and extension", "Distinguish descriptive patterns from signals with predictive value"},
-		Scopes:           []string{ScopeForecastBrief, ScopeForecastHistory, ScopeMarketSnapshot}},
+		Scopes:           []string{ScopeMarketPositioning, ScopeForecastBrief, ScopeForecastHistory, ScopeMarketSnapshot}},
 		[]string{"Trend Following", "Momentum & Mean Reversion", "Multi-Timeframe Structure"}, hc("technical_analyst", 2), llm)...)
 	agents = append(agents, team(Agent{ID: "market_structure_analyst", Name: "Market Structure Analyst", Title: "Market Structure Analyst", Dept: "research", ReportsTo: "head_research",
 		Description:      "Studies volume, liquidity, spreads and order-book depth.",
 		Responsibilities: []string{"Assess liquidity and execution conditions", "Detect volume expansion and thin markets", "Warn where depth cannot absorb the firm's size"},
-		Scopes:           []string{ScopeForecastBrief, ScopeForecastHistory, ScopeMarketSnapshot, ScopeMarketOrderbook}},
+		Scopes:           []string{ScopeMarketPositioning, ScopeForecastBrief, ScopeForecastHistory, ScopeMarketSnapshot, ScopeMarketOrderbook}},
 		[]string{"Liquidity & Depth", "Volume & Flow"}, hc("market_structure_analyst", 1), llm)...)
 	agents = append(agents, team(Agent{ID: "macro_analyst", Name: "Macro Analyst", Title: "Macro Analyst", Dept: "research", ReportsTo: "head_research",
 		Description:      "Studies market regime, BTC dominance and cross-asset context.",
 		Responsibilities: []string{"Classify the regime as risk-on, risk-off or neutral", "Interpret dominance and total market-cap shifts", "Explain how the regime affects each candidate"},
-		Scopes:           []string{ScopeForecastBrief, ScopeForecastHistory, ScopeMarketOverview, ScopeMarketSnapshot}},
+		Scopes:           []string{ScopeMarketNews, ScopeMarketPositioning, ScopeForecastBrief, ScopeForecastHistory, ScopeMarketOverview, ScopeMarketSnapshot}},
 		[]string{"Regime & Dominance", "Cross-Asset Rotation"}, hc("macro_analyst", 1), llm)...)
 	agents = append(agents, team(Agent{ID: "sentiment_analyst", Name: "Sentiment Analyst", Title: "Sentiment Analyst", Dept: "research", ReportsTo: "head_research",
 		Description:      "Studies crowd positioning and sentiment extremes.",
 		Responsibilities: []string{"Interpret Fear & Greed and its extremes", "Spot crowded, extended moves likely to mean-revert", "Assess whether sentiment confirms or contradicts price"},
-		Scopes:           []string{ScopeForecastBrief, ScopeForecastHistory, ScopeMarketOverview, ScopeMarketSnapshot}},
+		Scopes:           []string{ScopeMarketNews, ScopeMarketPositioning, ScopeForecastBrief, ScopeForecastHistory, ScopeMarketOverview, ScopeMarketSnapshot}},
 		[]string{"Fear & Greed Positioning", "Crowding & Extension"}, hc("sentiment_analyst", 1), llm)...)
 	agents = append(agents, []*Agent{
 
@@ -390,7 +409,7 @@ func newOrg(modelDefault, modelFinal, effort string, headcount map[string]int) *
 		llm(Agent{ID: "quant_researcher", Name: "Head of Quant Research", Title: "Head of Quant Research", Dept: "quant", ReportsTo: "cio",
 			Description:      "Reviews the systematic screen's statistical evidence and its known failure modes.",
 			Responsibilities: []string{"Assess whether screener signals are robust or noise", "Flag overfitting, regime sensitivity and correlation crowding", "Estimate volatility and drawdown risk per candidate"},
-			Scopes:           []string{ScopeLossAudit, ScopeForecastBrief, ScopeForecastHistory, ScopeMathSheets, ScopeMarketSnapshot, ScopeQuantScreen, ScopeCorrelations, ScopePerformance}}),
+			Scopes:           []string{ScopeMarketPositioning, ScopeLossAudit, ScopeForecastBrief, ScopeForecastHistory, ScopeMathSheets, ScopeMarketSnapshot, ScopeQuantScreen, ScopeCorrelations, ScopePerformance}}),
 		sys(Agent{ID: "signal_engine", Name: "Quant Screener", Title: "Signal Engine", Dept: "quant", ReportsTo: "quant_researcher",
 			Description:      "Deterministic screener that scores every coin in the universe for long setups.",
 			Responsibilities: []string{"Score trend, momentum, volume and liquidity", "Rank the universe and select candidates", "Always include held coins for review"},
@@ -421,7 +440,7 @@ func newOrg(modelDefault, modelFinal, effort string, headcount map[string]int) *
 		Description:      "Gives a purely mechanical, numbers-only view of each trade from the math engine's sheets, ignoring narrative.",
 		Responsibilities: []string{"Interpret simulated and historical hit probabilities", "Judge whether expected value survives costs and estimation error", "Recommend a mechanically justified size, stop and target"},
 		Guidance:         "Be mechanical: no stories, only the mathematics. Treat a disagreement between the simulated and empirical probabilities as estimation risk.",
-		Scopes:           []string{ScopeForecastBrief, ScopeConsensus, ScopeMarketSnapshot, ScopeQuantScreen, ScopeCorrelations, ScopeMathSheets}},
+		Scopes:           []string{ScopeMarketPositioning, ScopeForecastBrief, ScopeConsensus, ScopeMarketSnapshot, ScopeQuantScreen, ScopeCorrelations, ScopeMathSheets}},
 		[]string{"Probability & Expected Value", "Volatility & Tail Risk", "Statistical Edge & Regime"}, hc("math_analyst", 3), llm)...)
 	agents = append(agents, []*Agent{
 		// Risk
@@ -429,17 +448,17 @@ func newOrg(modelDefault, modelFinal, effort string, headcount map[string]int) *
 			Description:      "Owns the risk framework and independently approves or blocks risk-taking.",
 			Responsibilities: []string{"Approve, reduce or reject proposals on risk grounds", "Challenge leverage, concentration and illiquid exposure", "Escalate breaches"},
 			Guidance:         "You are independent of the investment team. Your job is to keep risk within appetite, not to minimise it: approve positive-EV trades that sit within the limits, reduce size when risk is elevated, and reject only when appetite would be breached or the risk is not understood.",
-			Scopes:           []string{ScopeLossAudit, ScopeMathSheets, ScopeMarketOverview, ScopeBook, ScopeRiskLimits, ScopeProposals, ScopeRiskAssessments, ScopeApprovalChain, ScopeConsensus, ScopePerformance, ScopeDecisionHistory, ScopeTeamDigest}}),
+			Scopes:           []string{ScopeRiskAllocation, ScopeMarketNews, ScopeMarketPositioning, ScopeLossAudit, ScopeMathSheets, ScopeMarketOverview, ScopeBook, ScopeRiskLimits, ScopeProposals, ScopeRiskAssessments, ScopeApprovalChain, ScopeConsensus, ScopePerformance, ScopeDecisionHistory, ScopeTeamDigest}}),
 	}...)
 	agents = append(agents, team(Agent{ID: "market_risk", Name: "Market Risk Analyst", Title: "Market Risk Analyst", Dept: "risk", ReportsTo: "cro",
 		Description:      "Evaluates price, volatility and correlation risk of proposals against the book.",
 		Responsibilities: []string{"Estimate loss under stop and gap scenarios", "Check correlation with current holdings", "Recommend approve, reduce or reject"},
-		Scopes:           []string{ScopeMarketSnapshot, ScopeCorrelations, ScopeBook, ScopeRiskLimits, ScopeProposals, ScopeMathSheets}},
+		Scopes:           []string{ScopeRiskAllocation, ScopeMarketNews, ScopeMarketPositioning, ScopeMarketSnapshot, ScopeCorrelations, ScopeBook, ScopeRiskLimits, ScopeProposals, ScopeMathSheets}},
 		[]string{"Volatility & Gap Risk", "Correlation & Concentration"}, hc("market_risk", 1), llm)...)
 	agents = append(agents, team(Agent{ID: "liquidity_risk", Name: "Liquidity Risk Analyst", Title: "Liquidity Risk Analyst", Dept: "risk", ReportsTo: "cro",
 		Description:      "Assesses whether positions can be entered and exited under normal and stressed conditions.",
 		Responsibilities: []string{"Compare order size with order-book depth", "Estimate exit cost under stress", "Recommend size limits"},
-		Scopes:           []string{ScopeMarketSnapshot, ScopeMarketOrderbook, ScopeBook, ScopeProposals}},
+		Scopes:           []string{ScopeMarketPositioning, ScopeMarketSnapshot, ScopeMarketOrderbook, ScopeBook, ScopeProposals}},
 		nil, hc("liquidity_risk", 1), llm)...)
 	agents = append(agents, []*Agent{
 		sys(Agent{ID: "risk_engine", Name: "Pre-Trade Risk Engine", Title: "Risk Systems", Dept: "risk", ReportsTo: "cro",
@@ -454,7 +473,7 @@ func newOrg(modelDefault, modelFinal, effort string, headcount map[string]int) *
 			Description:      "Gathers the facts behind every loss (decision-time evidence, price path, exit, costs, approval chain), finds out what went wrong and why, and writes the audit that the PM, the approvers and leadership use in the next run.",
 			Responsibilities: []string{"Investigate every losing trade and losing open position from the forensic record", "Separate avoidable process errors from normal variance and find repeating patterns", "Write checks for the approvers, guidance for the PM and a recovery plan that does not force the recovery"},
 			Guidance:         "Be a forensic accountant, not a pessimist: every claim cites a fact from the record. A stop-out on a positive-EV trade is variance unless the entry evidence was weak or ignored. Fixes change process or size; they never halt trading.",
-			Scopes:           []string{ScopeLossForensics, ScopeLossAudit, ScopeDecisionHistory, ScopeForecastHistory, ScopePerformance, ScopeBook, ScopeRiskLimits, ScopeMarketOverview, ScopeMarketSnapshot}}),
+			Scopes:           []string{ScopeRiskAllocation, ScopeMarketNews, ScopeMarketPositioning, ScopeLossForensics, ScopeLossAudit, ScopeDecisionHistory, ScopeForecastHistory, ScopePerformance, ScopeBook, ScopeRiskLimits, ScopeMarketOverview, ScopeMarketSnapshot}}),
 		sys(Agent{ID: "position_monitor", Name: "Position Monitor", Title: "Stop & Target Monitor", Dept: "risk", ReportsTo: "cro",
 			Description:      "Watches live prices and executes the stop-loss and take-profit levels approved at entry.",
 			Responsibilities: []string{"Mark positions to market continuously", "Trigger pre-approved stop-loss and take-profit exits", "Raise alerts on large moves"},
@@ -536,7 +555,7 @@ func newOrg(modelDefault, modelFinal, effort string, headcount map[string]int) *
 		llm(Agent{ID: "cco", Name: "Chief Compliance Officer", Title: "CCO", Dept: "compliance", ReportsTo: "ceo", Approver: true,
 			Description:      "Gives compliance sign-off on every proposal before the CIO decides.",
 			Responsibilities: []string{"Check proposals against firm policy and the restricted list", "Check the approval chain was followed", "Block churning and policy breaches"},
-			Scopes:           []string{ScopeLossAudit, ScopeProposals, ScopeApprovalChain, ScopeRiskLimits, ScopeBook, ScopeDecisionHistory, ScopeTeamDigest}}),
+			Scopes:           []string{ScopeMarketNews, ScopeLossAudit, ScopeProposals, ScopeApprovalChain, ScopeRiskLimits, ScopeBook, ScopeDecisionHistory, ScopeTeamDigest}}),
 		sys(Agent{ID: "compliance_monitor", Name: "Compliance Monitor", Title: "Compliance Rules Engine", Dept: "compliance", ReportsTo: "cco",
 			Description:      "Deterministic policy rules: restricted coins, cooldowns, trade limits, data-quality blocks.",
 			Responsibilities: []string{"Enforce restricted list and daily trade limits", "Block re-entry after a recent stop-out", "Block trading on coins with data-quality issues"},
@@ -550,7 +569,7 @@ func newOrg(modelDefault, modelFinal, effort string, headcount map[string]int) *
 		llm(Agent{ID: "ir_head", Name: "Head of Investor Relations", Title: "Investor Relations", Dept: "investor_relations", ReportsTo: "ceo",
 			Description:      "Writes the investor update on performance, risk and outlook.",
 			Responsibilities: []string{"Communicate approved, consistent performance information", "Explain risk and drawdowns plainly"},
-			Scopes:           []string{ScopeLossAudit, ScopeBook, ScopePerformance, ScopeFirmReports, ScopeMarketOverview}}),
+			Scopes:           []string{ScopeMarketNews, ScopeLossAudit, ScopeBook, ScopePerformance, ScopeFirmReports, ScopeMarketOverview}}),
 
 		// People
 		sys(Agent{ID: "head_people", Name: "Head of People", Title: "People & Admin", Dept: "people", ReportsTo: "ceo",

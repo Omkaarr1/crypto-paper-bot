@@ -190,7 +190,8 @@ type Proposal struct {
 	Math              *MathSheet    `json:"math,omitempty"`
 	Consensus         *OutcomeProbs `json:"consensus,omitempty"` // forecast consensus at these levels
 	Sizing            *SizingRef    `json:"sizing,omitempty"`
-	Learn             *LearnScore   `json:"learning,omitempty"` // outcome learner's score at decision time
+	Learn             *LearnScore   `json:"learning,omitempty"`    // outcome learner's score at decision time
+	Positioning       *Positioning  `json:"positioning,omitempty"` // derivatives positioning at decision time
 	Risk              *RiskImpact   `json:"risk_impact,omitempty"`
 	Checks            []Check       `json:"checks"`
 	RiskNotes         []string      `json:"risk_notes"`
@@ -475,6 +476,24 @@ type SizingRef struct {
 	LearnedMultiple float64 `json:"learned_multiple,omitempty"`
 	DeciderFactor   float64 `json:"decider_factor,omitempty"`
 	DeciderNote     string  `json:"decider_note,omitempty"`
+}
+
+// Positioning is the futures market's positioning in one coin (Binance
+// USDⓈ-M perpetuals): what leveraged traders pay and hold.
+type Positioning struct {
+	Coin             string    `json:"coin"`
+	Symbol           string    `json:"futures_symbol"`
+	FundingPct       float64   `json:"funding_rate_pct_8h"`    // last settled funding, % per 8h
+	Funding24hPct    float64   `json:"funding_avg_24h_pct_8h"` // mean of the last three settlements
+	FundingAnnualPct float64   `json:"funding_annualised_pct"`
+	PremiumPct       float64   `json:"perp_premium_pct"` // mark vs index price
+	OIUSDT           float64   `json:"open_interest_usdt"`
+	OIChange24hPct   float64   `json:"open_interest_change_24h_pct"`
+	LongShortRatio   float64   `json:"long_short_account_ratio"`
+	TakerBuySell1h   float64   `json:"taker_buy_sell_1h"`
+	TakerBuySell24h  float64   `json:"taker_buy_sell_24h"`
+	Flags            []string  `json:"flags"`
+	At               time.Time `json:"at"`
 }
 
 // LearnScore is the outcome learner's view of one buy: how much better or

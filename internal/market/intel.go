@@ -1,0 +1,333 @@
+package market
+
+import (
+	"context"
+	"encoding/xml"
+	"fmt"
+	"html"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"cryptofirm/internal/model"
+)
+
+// ---------- derivatives positioning (Binance USDⓈ-M perpetuals) ----------
+
+const futuresBase = "https://fapi.binance.com"
+
+type futSym struct {
+	sym string
+	at  time.Time
+}
+
+func (c *Client) futures(ctx context.Context, path string, q url.Values, v any) error {
+	return c.getJSON(ctx, futuresBase+path+"?"+q.Encode(), v)
+}
+
+// futuresSymbol finds the coin's perpetual (some trade per 1000 units, such
+// as 1000PEPEUSDT) and remembers the answer for 12 hours.
+func (c *Client) futuresSymbol(ctx context.Context, coin string) (string, error) {
+	c.mu.Lock()
+	if s, ok := c.futSyms[coin]; ok && time.Since(s.at) < 12*time.Hour {
+		c.mu.Unlock()
+		return s.sym, nil
+	}
+	c.mu.Unlock()
+	var lastErr error
+	for _, sym := range []string{coin + c.quote, "1000" + coin + c.quote} {
+		var v struct {
+			Symbol string `json:"symbol"`
+		}
+		err := c.futures(ctx, "/fapi/v1/premiumIndex", url.Values{"symbol": {sym}}, &v)
+		if err == nil && v.Symbol == sym {
+			c.rememberFutures(coin, sym)
+			return sym, nil
+		}
+		if err != nil && !strings.Contains(err.Error(), "HTTP 400") {
+			lastErr = err
+		}
+	}
+	if lastErr != nil {
+		return "", lastErr // a network error: try again next cycle
+	}
+	c.rememberFutures(coin, "")
+	return "", nil
+}
+
+func (c *Client) rememberFutures(coin, sym string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.futSyms == nil {
+		c.futSyms = map[string]futSym{}
+	}
+	c.futSyms[coin] = futSym{sym, time.Now()}
+}
+
+// Positioning returns the coin's funding, premium, open interest, long/short
+// ratio and taker flow, or nil when it has no perpetual.
+func (c *Client) Positioning(ctx context.Context, coin string) (*model.Positioning, error) {
+	sym, err := c.futuresSymbol(ctx, coin)
+	if err != nil || sym == "" {
+		return nil, err
+	}
+	p := &model.Positioning{Coin: coin, Symbol: sym, At: time.Now()}
+	q := url.Values{"symbol": {sym}}
+	var prem struct {
+		Mark    string `json:"markPrice"`
+		Index   string `json:"indexPrice"`
+		Funding string `json:"lastFundingRate"`
+	}
+	if err := c.futures(ctx, "/fapi/v1/premiumIndex", q, &prem); err != nil {
+		return nil, err
+	}
+	if idx := pf(prem.Index); idx > 0 {
+		p.PremiumPct = round4((pf(prem.Mark)/idx - 1) * 100)
+	}
+	var fr []struct {
+		Rate string `json:"fundingRate"`
+	}
+	if err := c.futures(ctx, "/fapi/v1/fundingRate", url.Values{"symbol": {sym}, "limit": {"3"}}, &fr); err == nil && len(fr) > 0 {
+		sum := 0.0
+		for _, x := range fr {
+			sum += pf(x.Rate)
+		}
+		p.FundingPct = round4(pf(fr[len(fr)-1].Rate) * 100)
+		p.Funding24hPct = round4(sum / float64(len(fr)) * 100)
+		p.FundingAnnualPct = round4(p.FundingPct * 3 * 365)
+	}
+	hourly := url.Values{"symbol": {sym}, "period": {"1h"}, "limit": {"25"}}
+	var oi []struct {
+		Value string `json:"sumOpenInterestValue"`
+	}
+	if err := c.futures(ctx, "/futures/data/openInterestHist", hourly, &oi); err == nil && len(oi) > 0 {
+		p.OIUSDT = pf(oi[len(oi)-1].Value)
+		if first := pf(oi[0].Value); first > 0 && len(oi) >= 24 {
+			p.OIChange24hPct = round4((p.OIUSDT/first - 1) * 100)
+		}
+	}
+	var ls []struct {
+		Ratio string `json:"longShortRatio"`
+	}
+	if err := c.futures(ctx, "/futures/data/globalLongShortAccountRatio", url.Values{"symbol": {sym}, "period": {"1h"}, "limit": {"1"}}, &ls); err == nil && len(ls) > 0 {
+		p.LongShortRatio = round4(pf(ls[0].Ratio))
+	}
+	var tk []struct {
+		Buy  string `json:"buyVol"`
+		Sell string `json:"sellVol"`
+	}
+	if err := c.futures(ctx, "/futures/data/takerlongshortRatio", url.Values{"symbol": {sym}, "period": {"1h"}, "limit": {"24"}}, &tk); err == nil && len(tk) > 0 {
+		var b, s float64
+		for _, x := range tk {
+			b, s = b+pf(x.Buy), s+pf(x.Sell)
+		}
+		if s > 0 {
+			p.TakerBuySell24h = round4(b / s)
+		}
+		if last := tk[len(tk)-1]; pf(last.Sell) > 0 {
+			p.TakerBuySell1h = round4(pf(last.Buy) / pf(last.Sell))
+		}
+	}
+	return p, nil
+}
+
+func round4(x float64) float64 { return math.Round(x*1e4) / 1e4 }
+
+// ---------- news ----------
+
+// Headline is one news item.
+type Headline struct {
+	Source    string    `json:"source"`
+	Title     string    `json:"title"`
+	Summary   string    `json:"summary,omitempty"`
+	Published time.Time `json:"published"`
+}
+
+var newsFeeds = []struct{ Name, URL string }{
+	{"CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"},
+	{"Cointelegraph", "https://cointelegraph.com/rss"},
+	{"The Block", "https://www.theblock.co/rss.xml"},
+	{"Decrypt", "https://decrypt.co/feed"},
+}
+
+var (
+	tagRe   = regexp.MustCompile(`<[^>]+>`)
+	spaceRe = regexp.MustCompile(`\s+`)
+)
+
+func (c *Client) getBody(ctx context.Context, rawURL string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; cryptofirm-paper-bot/1.0)")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s: HTTP %d", rawURL, resp.StatusCode)
+	}
+	return body, nil
+}
+
+// Headlines returns the news published since the given time from every
+// feed, newest first, with one error line per feed that failed.
+func (c *Client) Headlines(ctx context.Context, since time.Time) ([]Headline, []string) {
+	var mu sync.Mutex
+	var out []Headline
+	var errs []string
+	var wg sync.WaitGroup
+	for _, fd := range newsFeeds {
+		wg.Add(1)
+		go func(name, u string) {
+			defer wg.Done()
+			hs, err := c.feed(ctx, name, u)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				errs = append(errs, name+": "+err.Error())
+				return
+			}
+			for _, h := range hs {
+				if h.Published.After(since) {
+					out = append(out, h)
+				}
+			}
+		}(fd.Name, fd.URL)
+	}
+	wg.Wait()
+	sort.Slice(out, func(i, j int) bool { return out[i].Published.After(out[j].Published) })
+	return out, errs
+}
+
+func (c *Client) feed(ctx context.Context, name, u string) ([]Headline, error) {
+	body, err := c.getBody(ctx, u)
+	if err != nil {
+		return nil, err
+	}
+	var doc struct {
+		Items []struct {
+			Title string `xml:"title"`
+			Date  string `xml:"pubDate"`
+			Desc  string `xml:"description"`
+		} `xml:"channel>item"`
+	}
+	if err := xml.Unmarshal(body, &doc); err != nil {
+		return nil, err
+	}
+	var out []Headline
+	for _, it := range doc.Items {
+		t := parseFeedTime(it.Date)
+		if t.IsZero() || strings.TrimSpace(it.Title) == "" {
+			continue
+		}
+		out = append(out, Headline{Source: name, Title: clean(it.Title, 200), Summary: clean(it.Desc, 220), Published: t})
+	}
+	return out, nil
+}
+
+func clean(s string, n int) string {
+	s = html.UnescapeString(tagRe.ReplaceAllString(html.UnescapeString(s), " "))
+	return truncate(strings.TrimSpace(spaceRe.ReplaceAllString(s, " ")), n)
+}
+
+func parseFeedTime(s string) time.Time {
+	s = strings.TrimSpace(s)
+	for _, layout := range []string{time.RFC1123Z, time.RFC1123, "Mon, 2 Jan 2006 15:04:05 -0700", "Mon, 2 Jan 2006 15:04:05 MST", time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
+}
+
+// ---------- Binance announcements ----------
+
+// Announcement is one Binance announcement.
+type Announcement struct {
+	Catalog  string    `json:"catalog"`
+	Title    string    `json:"title"`
+	Released time.Time `json:"released"`
+}
+
+// Binance announcement catalogs.
+const (
+	CatalogDelisting  = 161
+	CatalogLatestNews = 49
+)
+
+// BinanceAnnouncements returns the newest n announcements in a catalog.
+func (c *Client) BinanceAnnouncements(ctx context.Context, catalog, n int) ([]Announcement, error) {
+	var v struct {
+		Data struct {
+			Catalogs []struct {
+				Name     string `json:"catalogName"`
+				Articles []struct {
+					Title    string `json:"title"`
+					Released int64  `json:"releaseDate"`
+				} `json:"articles"`
+			} `json:"catalogs"`
+		} `json:"data"`
+	}
+	u := "https://www.binance.com/bapi/composite/v1/public/cms/article/list/query?type=1&pageNo=1&pageSize=" + strconv.Itoa(n) + "&catalogId=" + strconv.Itoa(catalog)
+	if err := c.getJSON(ctx, u, &v); err != nil {
+		return nil, err
+	}
+	var out []Announcement
+	for _, cat := range v.Data.Catalogs {
+		for _, a := range cat.Articles {
+			out = append(out, Announcement{Catalog: cat.Name, Title: a.Title, Released: time.UnixMilli(a.Released)})
+		}
+	}
+	return out, nil
+}
+
+// Delisting is a Binance spot delisting of one or more tokens.
+type Delisting struct {
+	Coins     []string  `json:"coins"`
+	Date      string    `json:"date"`
+	Title     string    `json:"title"`
+	Announced time.Time `json:"announced"`
+}
+
+var (
+	delistRe   = regexp.MustCompile(`^Binance Will Delist (.+?) on (\d{4}-\d{2}-\d{2})`)
+	delistSep  = regexp.MustCompile(`\s*(?:,|&|\band\b)\s*`)
+	delistCoin = regexp.MustCompile(`^[A-Z0-9]{2,12}$`)
+)
+
+// SpotDelistings picks the spot token delistings ("Binance Will Delist X, Y
+// on DATE") out of the announcements. Futures, margin and Alpha removals
+// and pair removals do not delist the token from spot and are left out.
+func SpotDelistings(anns []Announcement) []Delisting {
+	var out []Delisting
+	for _, a := range anns {
+		m := delistRe.FindStringSubmatch(strings.TrimSpace(a.Title))
+		if m == nil {
+			continue
+		}
+		d := Delisting{Date: m[2], Title: a.Title, Announced: a.Released}
+		for _, part := range delistSep.Split(m[1], -1) {
+			if f := strings.Fields(part); len(f) > 0 && delistCoin.MatchString(f[0]) {
+				d.Coins = append(d.Coins, f[0])
+			}
+		}
+		if len(d.Coins) > 0 {
+			out = append(out, d)
+		}
+	}
+	return out
+}

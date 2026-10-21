@@ -29,6 +29,7 @@ type Client struct {
 	global    Global
 	globalAt  time.Time
 	baseIndex int
+	futSyms   map[string]futSym // coin → perpetual symbol ("" = none)
 }
 
 func NewClient(quote string) *Client {

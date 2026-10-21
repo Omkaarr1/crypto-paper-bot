@@ -68,6 +68,7 @@ type Firm struct {
 	forceReport bool
 	run         *cycleRun
 	latencyMin  float64 // EWMA of market-snapshot → execution delay, minutes
+	delist      []market.Delisting
 
 	runNow  chan string
 	reviewQ chan int64
@@ -107,6 +108,7 @@ func New(cfg config.Config, st *store.Store, bus *events.Bus) (*Firm, error) {
 	}
 	st.GetState("last_work", &f.lastWork)
 	st.GetState("latency_min", &f.latencyMin)
+	st.GetState("delistings", &f.delist)
 	if f.lastWork == nil {
 		f.lastWork = map[string]workNote{}
 	}
