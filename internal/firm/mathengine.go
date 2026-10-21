@@ -6,7 +6,6 @@ import (
 	"math"
 	"math/rand"
 	"sort"
-	"time"
 
 	"cryptofirm/internal/market"
 	"cryptofirm/internal/model"
@@ -25,12 +24,17 @@ func (f *Firm) atrLevels(cd *market.CoinData) (stop, target float64) {
 // to the snapshot's candles); researchTarget, when set, is checked for
 // plausibility.
 func (f *Firm) mathSheet(cd *market.CoinData, hist []market.Candle, entry, stop, target, researchTarget float64, researchHorizon int, basis string) *model.MathSheet {
+	return f.mathSheetH(cd, hist, entry, stop, target, researchTarget, researchHorizon, basis, f.cfg.MCHorizon)
+}
+
+// mathSheetH is mathSheet over a given holding period in hours.
+func (f *Firm) mathSheetH(cd *market.CoinData, hist []market.Candle, entry, stop, target, researchTarget float64, researchHorizon int, basis string, horizon int) *model.MathSheet {
 	cs := hist
 	if len(cs) < len(cd.Candles) {
 		cs = cd.Candles
 	}
 	m := &model.MathSheet{Coin: cd.Coin, Basis: basis, EntryUSDT: entry, StopUSDT: stop, TargetUSDT: target,
-		HorizonHours: f.cfg.MCHorizon, Paths: f.cfg.MCPaths, ATRPct: round2(cd.ATRPct)}
+		HorizonHours: horizon, Paths: f.cfg.MCPaths, ATRPct: round2(cd.ATRPct)}
 	if entry <= 0 || stop <= 0 || target <= entry || stop >= entry {
 		m.Mechanical, m.MechanicalReason = "unfavorable", "invalid stop/target geometry"
 		return m
@@ -59,9 +63,7 @@ func (f *Firm) mathSheet(cd *market.CoinData, hist []market.Candle, entry, stop,
 	m.DailyVolPct = round2(sd * math.Sqrt(24) * 100)
 	m.DriftPctPerDay = round2(mu * 24 * 100)
 
-	h := fnv.New64a()
-	h.Write([]byte(cd.Coin))
-	rng := rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(h.Sum64())))
+	rng := rand.New(rand.NewSource(inputSeed(cd.Coin, cs, entry, stop, target, float64(horizon))))
 	m.DriftShrink = f.cfg.DriftShrink
 	shrunk := shrinkDrift(r, f.cfg.DriftShrink)
 	pT, pS, pN, mean, variance := simulate(rng, shrunk, sp, tp, m.HorizonHours, m.Paths)
@@ -313,4 +315,28 @@ func blendEV(hist, setup float64, setupN int, mc float64) float64 {
 		return 0.25*hist + 0.35*setup + 0.40*mc
 	}
 	return 0.40*hist + 0.60*mc
+}
+
+// inputSeed seeds a simulation from its inputs alone (the coin, its latest
+// candle and the trade's parameters), so the same data always gives the
+// same numbers and every figure can be reproduced in an audit.
+func inputSeed(coin string, cs []market.Candle, params ...float64) int64 {
+	h := fnv.New64a()
+	h.Write([]byte(coin))
+	var b [8]byte
+	put := func(x uint64) {
+		for i := range b {
+			b[i] = byte(x >> (8 * i))
+		}
+		h.Write(b[:])
+	}
+	if n := len(cs); n > 0 {
+		put(uint64(cs[n-1].OpenTime.Unix()))
+		put(math.Float64bits(cs[n-1].Close))
+		put(uint64(n))
+	}
+	for _, p := range params {
+		put(math.Float64bits(p))
+	}
+	return int64(h.Sum64())
 }

@@ -19,7 +19,7 @@ type stageDef struct{ Key, Name, Dept, Lead string }
 
 var stageDefs = []stageDef{
 	{"market_data", "Market Data", "technology", "market_data_engineer"},
-	{"learning", "Loss Audit & Learning", "risk", "loss_auditor"},
+	{"learning", "Learning & Recovery Plan", "risk", "recovery_decider"},
 	{"intel", "Reporting Officers", "research", "news_officer"},
 	{"screening", "Quant Screen", "quant", "signal_engine"},
 	{"research", "Research & Forecast Panel", "research", "head_research"},
@@ -31,6 +31,7 @@ var stageDefs = []stageDef{
 	{"approval", "Approval Chain", "investment", "cio"},
 	{"execution", "Execution", "trading", "execution_trader"},
 	{"settlement", "Settlement & P&L", "operations", "coo"},
+	{"loss_audit", "Loss Audit", "risk", "loss_auditor"},
 	{"followups", "Follow-up Tasks", "governance", "ceo"},
 	{"reporting", "Reporting & Governance", "governance", "ceo"},
 }
@@ -202,9 +203,12 @@ type cycleRun struct {
 	learner   *learner
 	recovery  *recoveryPlan
 	approvers []approverRecord
-	auditDone chan struct{}
+
+	earlyDone     chan struct{} // the Desk Head and the CCO rule while the risk analysts work
+	earlyVerdicts map[string]verdict
 
 	positioning map[string]*model.Positioning
+	holdVals    map[string]*model.HoldValue
 	alloc       *allocPlan
 	posDone     chan struct{}
 	newsDone    chan struct{}
@@ -221,6 +225,7 @@ var sysStage = map[string]string{
 	"head_people": "reporting", "forecast_aggregator": "consensus", "confirmation_engine": "consensus",
 	"calibration_analyst": "settlement", "systematic_trader": "portfolio",
 	"trade_learner": "learning", "recovery_decider": "learning",
+	"math_analyst_1": "math", "math_analyst_2": "math", "math_analyst_3": "math", "market_risk": "risk", "liquidity_risk": "risk",
 	"positioning_officer": "intel", "risk_allocator": "portfolio",
 }
 
@@ -298,7 +303,7 @@ func (r *cycleRun) sheetsFor(coins []string) map[string]any {
 	eq := r.f.book().Equity()
 	for c, v := range out {
 		m := v.(*model.MathSheet)
-		if sz := r.f.sizingRef(eq, 1, m.EntryUSDT, m.StopUSDT, r.halfKelly(c, m), m.DailyVolPct, m.VaR95Pct); eq > 0 {
+		if sz := r.f.sizingRef(eq, 1, m.EntryUSDT, m.StopUSDT, r.halfKelly(c, m), sizingVol(m), m.VaR95Pct); eq > 0 {
 			r.decide(sz, c, "pm", r.ideaEV(c, m), m.RewardRisk, m.StopPct, m)
 			sizing[c] = round2(sz.RecommendedINR / eq * 100)
 		}
@@ -338,25 +343,22 @@ func (f *Firm) runCycle(ctx context.Context, trigger string) {
 	r.publish()
 
 	steps := []func(*model.StageRecord) (string, any, error){
-		r.marketData, nil, nil, r.screening, r.research, r.consensus, r.synthesis, r.math, r.portfolio,
-		r.risk, r.approval, r.execution, r.settlement, r.followups, r.reporting,
+		r.marketData, r.learningStage, nil, r.screening, r.research, r.consensus, r.synthesis, r.math, r.portfolio,
+		r.risk, r.approval, r.execution, r.settlement, r.lossAuditStage, r.followups, r.reporting,
 	}
 	// Stages in the same group run concurrently: the research notes and the
-	// math desk do not depend on each other. The learning stage (1) and the
-	// reporting officers (2) run in the background alongside everything up to
-	// portfolio construction.
-	groups := [][]int{{0}, {1}, {2}, {3}, {4}, {5}, {6, 7}, {8}, {9}, {10}, {11}, {12}, {13}, {14}}
+	// math desk; the loss audit and the follow-ups. The reporting officers
+	// (2) run in the background alongside everything up to portfolio
+	// construction. The loss audit runs after settlement, so the next cycle
+	// starts with it.
+	groups := [][]int{{0}, {1}, {2}, {3}, {4}, {5}, {6, 7}, {8}, {9}, {10}, {11}, {12}, {13, 14}, {15}}
 	status := "completed"
 	for _, g := range groups {
 		if ctx.Err() != nil {
 			status = "aborted"
 			break
 		}
-		switch stageDefs[g[0]].Key {
-		case "learning":
-			r.startLearning(g[0])
-			continue
-		case "intel":
+		if stageDefs[g[0]].Key == "intel" {
 			r.startIntel(g[0])
 			continue
 		}
@@ -628,6 +630,8 @@ func (r *cycleRun) screening(st *model.StageRecord) (string, any, error) {
 		}
 		return fmt.Sprintf("Optimised levels for %d coins; %d show positive blended expected value after costs", len(scan), pos), b.String(), nil
 	})
+	r.measureSheets()
+	r.valueHoldings()
 
 	// Candidates: the best new opportunities by expected value first, topped
 	// up with the strongest screen scores; held coins are reviewed on top, so
@@ -715,29 +719,65 @@ func (r *cycleRun) research(st *model.StageRecord) (string, any, error) {
 	team = append(team, "quant_researcher")
 	coins := r.candidates
 	r.wait(r.posDone, 45*time.Second, "Positioning report")
-	r.wait(r.newsDone, 60*time.Second, "News report")
-	var mu sync.Mutex
+	r.wait(r.newsDone, 45*time.Second, "News report")
+	// The slowest disciplines split their coins over two parallel sessions,
+	// within the firm's limit on concurrent AI sessions.
+	type job struct {
+		id       string
+		coins    []string
+		part, of int
+	}
+	var jobs []job
+	for _, id := range team {
+		n := 1
+		if strings.HasPrefix(id, "technical_analyst") && len(coins) >= 8 {
+			n = 2
+		}
+		parts := split(coins, n)
+		for i, cs := range parts {
+			jobs = append(jobs, job{id, cs, i + 1, len(parts)})
+		}
+	}
 	var firstErr error
-	parallel(team, func(id string) {
+	got := map[string][]*analystOut{}
+	prev := r.f.previousViews()
+	r.runSessions("Research panel", len(jobs), 45*time.Second, 7*time.Minute, func(ctx context.Context, k int, commit func(func())) {
+		j := jobs[k]
+		id, coins := j.id, j.coins
 		a := f.org.Get(id)
 		spec := a.Title
 		if a.Specialty != "" {
 			spec += " — " + a.Specialty
 		}
+		session := ""
+		if j.of > 1 {
+			session = fmt.Sprintf(" (session %d of %d: your other session covers the rest of the candidates)", j.part, j.of)
+		}
+		var held []string
+		for _, c := range coins {
+			for _, h := range r.held {
+				if c == h {
+					held = append(held, c)
+				}
+			}
+		}
 		var out analystOut
-		_, err := f.callAgent(r.ctx, callSpec{
-			Agent: id, Stage: "research", Task: "Research views", CycleID: r.c.ID, Focus: coins,
-			Instructions: fmt.Sprintf(`Candidates this cycle: %s. Coins currently held (review them too): %s.
-Assess every candidate strictly from your discipline (%s) and return exactly one view per candidate coin.
+		_, err := f.callAgent(ctx, callSpec{
+			Agent: id, Stage: "research", Task: "Research views" + session, CycleID: r.c.ID, Focus: coins,
+			Instructions: fmt.Sprintf(`Coins in this session%s: %s. Of these, held now (review them too): %s.
+Assess every one strictly from your discipline (%s) and return exactly one view per coin.
+Your own view of each coin from last cycle, and the price move since, are in your briefing: start from it and change only what new evidence changes. Do not re-derive analysis that still holds, and do not recompute the firm's numbers (base rates, quant desk, positioning): use them as given.
 
 You are also an independent forecaster on the firm's forecast panel. For each coin the forecast brief gives the exact trade (entry, stop, target, %dh time stop) and the statistical base rate. Give:
 - p_target_first: your calibrated probability that the target trades before the stop within the time stop.
 - time_exit_return_pct: your expected return if neither level trades before the time stop.
 Method (superforecasting): start from the base rate, then adjust only for specific evidence from your own discipline. Keep adjustments modest (typically within ±10 points) unless the evidence is strong, and say what moved you in key_points. Your forecasts are scored against what actually happens (Brier score) and accurate forecasters get more weight.`,
-				strings.Join(coins, ", "), orNone(r.held), spec, f.cfg.MCHorizon),
+				session, strings.Join(coins, ", "), orNone(held), spec, f.cfg.MCHorizon),
 			Schema: analystSchema(),
 			Sections: func(p *Pack) {
+				p.Add("", "Your own views last cycle and the price move since (start from them; update only what changed)", r.previousFor(prev, id, coins))
 				f.marketSections(p, coins)
+				f.mathSections(p, coins)
 				p.Add(ScopeForecastBrief, "Forecast brief: the trades to forecast and their statistical base rates", r.forecastBrief(coins))
 				p.Add(ScopeQuantScreen, "Quant opportunity scan (optimised levels, expected value per trade)", r.scanDigest(coins))
 				p.Add(ScopeCorrelations, "Return correlations (72h, hourly)", func() any { return market.Correlations(r.snap, coins, 72) })
@@ -745,16 +785,20 @@ Method (superforecasting): start from the base rate, then adjust only for specif
 			},
 			Mock: func() any { return mockAnalyst(r, coins) },
 		}, &out)
-		mu.Lock()
-		defer mu.Unlock()
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
+		commit(func() {
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				return
 			}
-			return
-		}
-		r.views[id] = &out
+			got[id] = append(got[id], &out)
+		})
 	})
+	for id, parts := range got {
+		r.views[id] = mergeViews(parts)
+	}
+	r.saveViews()
 	if len(r.views) == 0 {
 		return "", nil, fmt.Errorf("no research analyst produced a view: %v", firstErr)
 	}
@@ -794,10 +838,11 @@ func (r *cycleRun) synthesis(st *model.StageRecord) (string, any, error) {
 	var out synthOut
 	_, err := f.callAgent(r.ctx, callSpec{
 		Agent: "head_research", Stage: "synthesis", Task: "Research notes", CycleID: r.c.ID, Focus: union(ideaCoins, r.held), AllowTasks: true,
-		Instructions: fmt.Sprintf("The forecast consensus selected these ideas by expected value: %s. Holdings to review: %s.\nWrite one research note per idea in ideas (keep each coin and direction): a tight thesis, the realistic price target your analysts' evidence supports within the %dh holding period, the evidence and the invalidation. Review every held coin in position_reviews. Use rejected only to flag an idea with a serious factual problem (data error, delisting risk); the PM will see it.",
+		Instructions: fmt.Sprintf("The forecast consensus selected these ideas by expected value: %s. Holdings to review: %s.\nWrite one research note per idea in ideas (keep each coin and direction): a tight thesis, the realistic price target your analysts' evidence supports within the %dh holding period, the evidence and the invalidation. Review every held coin in position_reviews. Use rejected only to flag an idea with a serious factual problem (data error, delisting risk); the PM will see it. Your notes from last cycle are in your briefing: keep what still holds and change only what the new evidence changes; holdings are kept or exited on their value as they stand, which the firm has computed for you.",
 			orNone(ideaCoins), orNone(r.held), f.cfg.MCHorizon),
 		Schema: synthesisSchema(),
 		Sections: func(p *Pack) {
+			p.Add("", "Your research notes last cycle (keep what still holds; update only what changed)", f.previousSynthesis())
 			p.Add(ScopeResearchViews, "Analyst views this cycle", r.viewsDigest())
 			p.Add(ScopeConsensus, "Forecast consensus for the selected ideas", r.consensusDigest(union(ideaCoins, r.held)))
 			f.marketSections(p, union(ideaCoins, r.held))
@@ -833,6 +878,7 @@ func (r *cycleRun) synthesis(st *model.StageRecord) (string, any, error) {
 		}
 	}
 	r.synth = &out
+	f.store.SetState("last_synthesis", map[string]any{"cycle": r.c.ID, "at": time.Now(), "notes": out})
 	r.mu.Lock()
 	r.c.Regime = out.MarketRegime
 	r.mu.Unlock()
@@ -890,28 +936,24 @@ func (r *cycleRun) math(st *model.StageRecord) (string, any, error) {
 		}
 		return strings.Join(parts, "; "), b.String(), nil
 	})
-	team := f.org.RoleIDs("math_analyst")
-	var mu sync.Mutex
-	parallel(team, func(id string) {
-		a := f.org.Get(id)
-		var out mathOut
-		_, err := f.callAgent(r.ctx, callSpec{
-			Agent: id, Stage: "math", Task: "Mechanical trade view", CycleID: r.c.ID, Focus: coins,
-			Instructions: fmt.Sprintf("Give a purely mechanical view of each idea (%s) from your specialty: %s. The math engine has already searched stop/target geometries and chosen the one with the best blended expected value (see grid_top). Use the sheets: simulated vs historical first-passage probabilities, the similar-setup back-test (how past hours with the same trend/momentum/RSI pattern performed versus baseline), whether the research price target is plausible (sigmas and reach probability), break-even win rate, EV after %.2f%% round-trip fees, Kelly, VaR/ES and ATR geometry. Recommend stop/target levels and a maximum size as %% of equity: start from the sizing calculator's figure in the sheets and go below it only for a specific numeric reason.",
-				strings.Join(coins, ", "), a.Specialty, 2*f.cfg.FeeRate*100),
-			Schema: mathSchema(),
-			Sections: func(p *Pack) {
-				p.Add(ScopeMathSheets, "Math engine sheets", r.sheetsFor(coins))
-				f.marketSections(p, coins)
-			},
-			Mock: func() any { return mockMath(r, coins) },
-		}, &out)
-		if err == nil {
-			mu.Lock()
-			r.mathViews[id] = &out
-			mu.Unlock()
-		}
-	})
+	// The math analysts are deterministic: the quant desk's measures and
+	// rule-based views, computed in milliseconds from the coin data.
+	r.measureSheets()
+	views := r.quantViews(coins)
+	for _, id := range f.org.RoleIDs("math_analyst") {
+		out := views[id]
+		f.sysWork(id, r.c.ID, "Quant desk view", func() (string, string, error) {
+			var b strings.Builder
+			fmt.Fprintf(&b, "Deterministic analysis: %s.\n\n| Coin | View | Fair p(target) | Max size %% | Notes |\n|---|---|---|---|---|\n", f.org.Get(id).Specialty)
+			for _, v := range out.Views {
+				fmt.Fprintf(&b, "| %s | %s | %.0f%% | %.1f | %s |\n", v.Coin, v.MechanicalView, v.FairWinProb*100, v.MaxSizePct, strings.Join(v.Notes, "; "))
+			}
+			return out.Summary, b.String(), nil
+		})
+		r.mu.Lock()
+		r.mathViews[id] = out
+		r.mu.Unlock()
+	}
 	var parts []string
 	for _, c := range coins {
 		votes := map[string]int{}
@@ -976,7 +1018,6 @@ func (r *cycleRun) portfolio(st *model.StageRecord) (string, any, error) {
 	if r.paDone != nil {
 		<-r.paDone
 	}
-	r.waitAudit(3 * time.Minute)
 	r.wait(r.newsDone, 3*time.Minute, "News report")
 	// The plan was set at the start of the cycle; its hold verdicts are
 	// refreshed now that this cycle's forecasts exist.
@@ -993,14 +1034,14 @@ func (r *cycleRun) portfolio(st *model.StageRecord) (string, any, error) {
 	eqNow := f.book().Equity()
 	for _, i := range r.ideas {
 		if s := r.sheets[i.Coin]; s != nil && i.Direction == "long" {
-			sz := f.sizingRef(eqNow, r.snap.USDTINR, s.EntryUSDT, s.StopUSDT, r.halfKelly(i.Coin, s), s.DailyVolPct, s.VaR95Pct)
+			sz := f.sizingRef(eqNow, r.snap.USDTINR, s.EntryUSDT, s.StopUSDT, r.halfKelly(i.Coin, s), sizingVol(s), s.VaR95Pct)
 			learned[i.Coin] = r.decide(sz, i.Coin, "pm", r.ideaEV(i.Coin, s), s.RewardRisk, s.StopPct, s)
 			sizing[i.Coin] = sz
 		}
 	}
 	for _, c := range addCoins {
 		if s, fc := r.sheets[c], r.forecasts[c]; s != nil && sizing[c] == nil {
-			sz := f.sizingRef(eqNow, r.snap.USDTINR, fc.EntryUSDT, fc.StopUSDT, r.halfKelly(c, s), s.DailyVolPct, s.VaR95Pct)
+			sz := f.sizingRef(eqNow, r.snap.USDTINR, fc.EntryUSDT, fc.StopUSDT, r.halfKelly(c, s), sizingVol(s), s.VaR95Pct)
 			learned[c] = r.decide(sz, c, "pm", fc.Consensus.EVPct, s.RewardRisk, fc.LossPct, s)
 			sizing[c] = sz
 		}
@@ -1025,7 +1066,8 @@ Rules (hard limits are enforced automatically afterwards, so stay within them):
 - Propose every idea with positive expected value after round-trip costs (%.2f%% fees plus the coin's quoted spread; use the math desk's optimised levels and probabilities). Idle cash earns nothing; put capital to work when the edge is positive.
 - Size by conviction, not all-or-nothing: calculator size (it already includes the recovery scale and the idea's learned multiple) × the consensus size_multiple (0.5–1.0 from the confirmation checklist). ZERO only when the consensus expected value is negative. Every position carries a pre-approved time stop at the math desk's horizon, so a thesis that fails to play out is exited automatically.
 - A systematic sleeve will also take probe positions mechanically in high-EV coins you do not propose; your discretionary proposals take precedence.
-- Use the position-sizing calculator (quantity = risk budget ÷ planned loss per unit, cross-checked with half-Kelly, a volatility target and the cap). Recompute it for your own stop; explain any deviation from its recommendation.
+- Use the position-sizing calculator as given (quantity = risk budget ÷ planned loss per unit, cross-checked with half-Kelly, the volatility forecast and the cap). After you propose, the firm recomputes it at your exact levels and the risk engine fits the size to every limit, so do not recompute it; explain only a deliberate deviation from its size.
+- Do not recompute numbers the firm has already computed (house EV, probabilities, costs, the quant desk's measures, holdings' values): use them as given and spend your reasoning on the decision.
 - At most %d proposals.%s`, orNone(r.held), f.cfg.MinStopPct, f.cfg.MaxStopPct, f.cfg.MinRewardRisk, f.cfg.MaxRiskPerTradePct, f.cfg.MaxPositionPct, len(r.held), f.cfg.MaxOpenPositions, 2*f.cfg.FeeRate*100, f.cfg.IdeasPerCycle+len(r.held), addLine),
 		Schema: pmSchema(),
 		Sections: func(p *Pack) {
@@ -1078,6 +1120,9 @@ Rules (hard limits are enforced automatically afterwards, so stay within them):
 				rt, rh = p.Research.TargetUSDT, p.Research.HorizonHours
 			}
 			p.Math = f.mathSheet(cd, r.hist[coin], p.EntryUSDT, p.StopUSDT, p.TargetUSDT, rt, rh, "proposal")
+			if base := r.sheets[coin]; base != nil && base.Quant != nil {
+				p.Math.Quant = forTrade(base.Quant, p.Math)
+			}
 			if fc := r.forecasts[coin]; fc != nil && sameLevels(fc.StopUSDT, p.StopUSDT) && sameLevels(fc.TargetUSDT, p.TargetUSDT) {
 				cons := fc.Consensus
 				p.Consensus = &cons
@@ -1087,12 +1132,13 @@ Rules (hard limits are enforced automatically afterwards, so stay within them):
 			if o := proposalOutcomes(p); o != nil {
 				hk = houseHalfKelly(p.Math, o.EVPct)
 			}
-			p.Sizing = f.sizingRef(l.Equity(), r.snap.USDTINR, p.EntryUSDT, p.StopUSDT, hk, p.Math.DailyVolPct, p.Math.VaR95Pct)
+			p.Sizing = f.sizingRef(l.Equity(), r.snap.USDTINR, p.EntryUSDT, p.StopUSDT, hk, sizingVol(p.Math), p.Math.VaR95Pct)
 			p.Learn = r.decide(p.Sizing, coin, "pm", houseEV(p), p.RewardRisk, stopPctOf(p)*100, p.Math)
 			p.Positioning = r.positioningOf(coin)
 			p.Sizing.ProposedINR = p.SizeINR
 		} else {
 			p.Research = r.researchCase(coin, cd.PriceUSDT)
+			p.Hold = f.holdValue(coin)
 		}
 		p.CurrentINR = p.SizeINR
 		f.store.CreateProposal(p)
@@ -1244,38 +1290,10 @@ func (r *cycleRun) risk(st *model.StageRecord) (string, any, error) {
 	if len(live) == 0 {
 		return "All proposals stopped by hard limits or policy", r.proposalDigest(), nil
 	}
-	coins := proposalCoins(live)
-	scope := union(coins, r.held)
-	team := append(f.org.RoleIDs("market_risk"), f.org.RoleIDs("liquidity_risk")...)
-	var mu sync.Mutex
-	parallel(team, func(id string) {
-		var out riskOut
-		_, err := f.callAgent(r.ctx, callSpec{
-			Agent: id, Stage: "risk", Task: "Risk assessment", CycleID: r.c.ID, Focus: coins,
-			Instructions: f.houseModelNote() + "\n\nAssess every proposal from your risk discipline. Start from the proposed size and the sizing calculator; recommend a reduction only for a specific, quantified risk in your discipline (liquidity, gap, correlation, concentration, a limit), and reject only when that risk is unacceptable. Cite numbers.",
-			Schema:       riskAssessmentSchema(),
-			Sections: func(p *Pack) {
-				p.Add(ScopeProposals, "Proposals after hard checks", proposalPackets(live, false))
-				p.Add(ScopeCorrelations, "Return correlations (72h)", func() any { return market.Correlations(r.snap, scope, 72) })
-				p.Add(ScopeMathSheets, "Math desk", r.sheetsFor(coins))
-				f.marketSections(p, coins)
-			},
-			Mock: func() any { return mockRisk(live) },
-		}, &out)
-		if err != nil {
-			return
-		}
-		mu.Lock()
-		r.riskViews[id] = &out
-		for _, as := range out.Assessments {
-			for _, p := range live {
-				if p.ID == as.ProposalID {
-					p.RiskNotes = append(p.RiskNotes, fmt.Sprintf("%s: %s risk, %s (₹%.0f) — %s", f.agentName(id), as.RiskLevel, as.Recommendation, as.SuggestedSize, strings.Join(as.Notes, "; ")))
-				}
-			}
-		}
-		mu.Unlock()
-	})
+	// The risk desk rates every proposal by rule in milliseconds; then all
+	// three reviewers rule at once.
+	r.riskDesk(live)
+	r.startEarlyReviews(live)
 	for _, p := range live {
 		f.store.SaveProposal(p)
 	}
@@ -1382,6 +1400,24 @@ func proposalPackets(ps []*model.Proposal, withChain bool) []map[string]any {
 			if p.Positioning != nil {
 				m["derivatives_positioning"] = p.Positioning
 			}
+			// One set of numbers for everyone downstream: computed and
+			// reconciled once, used as given.
+			hn := map[string]any{"use_as_given": "computed and reconciled by the firm's engines; do not recompute",
+				"house_ev_pct": round2(houseEV(p)), "expected_inr": round2(houseEV(p) / 100 * p.CurrentINR),
+				"loss_at_stop_inr": round2(p.CurrentINR * (p.EntryUSDT - p.StopUSDT) / p.EntryUSDT), "reward_risk": p.RewardRisk}
+			if o := proposalOutcomes(p); o != nil {
+				hn["p_target"], hn["p_stop"], hn["p_time_exit"], hn["time_exit_return_pct"] = o.PTarget, o.PStop, o.PTimeout, o.TimeoutRet
+			}
+			if p.Math != nil {
+				hn["round_trip_cost_pct"] = sheetCost(p.Math)
+				if p.Math.Quant != nil {
+					hn["quant_desk"] = quantBrief(p.Math.Quant)
+				}
+			}
+			if p.Sizing != nil {
+				hn["calculator_size_inr"], hn["size_note"] = p.Sizing.RecommendedINR, p.Sizing.DeciderNote
+			}
+			m["house_numbers"] = hn
 			if p.Learn != nil {
 				m["learning"] = map[string]any{"house_expected_r": p.Learn.ExpectedR, "learned_residual_r": p.Learn.ResidualR, "sd_r": p.Learn.SDR,
 					"confidence": p.Learn.Confidence, "learned_size_multiple": p.Learn.Multiple, "drivers": p.Learn.Drivers, "trades_learned": p.Learn.Trades}
@@ -1389,6 +1425,9 @@ func proposalPackets(ps []*model.Proposal, withChain bool) []map[string]any {
 		} else {
 			m["sell_fraction"] = p.SellFraction
 			m["approx_value_inr"] = p.CurrentINR
+			if p.Hold != nil {
+				m["holding_as_it_stands"] = p.Hold
+			}
 		}
 		if p.Risk != nil {
 			m["risk_impact"] = p.Risk
@@ -1429,9 +1468,9 @@ type approverDef struct{ Agent, Role, Brief string }
 // another's ruling, which avoids anchoring); the CIO then makes the final
 // money decision with all three rulings in front of them.
 var reviewers = []approverDef{
-	{"desk_head", "Desk Head", "You are one of three independent reviewers (Desk Head, CRO, CCO) working in parallel; you will not see the others' rulings. Check each proposal fits the desk mandate and strategy."},
-	{"cro", "Chief Risk Officer", "You are one of three independent reviewers (Desk Head, CRO, CCO) working in parallel. Rule independently on risk: approve, reduce or reject. Use the quantitative risk impact (loss at stop, gap loss, book VaR before/after, stress) in each proposal."},
-	{"cco", "Chief Compliance Officer", "You are one of three independent reviewers (Desk Head, CRO, CCO) working in parallel. Give compliance sign-off: policy, process, churn and whether every control check passed."},
+	{"desk_head", "Desk Head", "You are one of three independent reviewers (Desk Head, CRO, CCO) working in parallel; you will not see the others' rulings. Rule on the desk's mandate and strategy: does each proposal fit the strategy and the book, and is capital going to the most expected rupees (the Risk Allocator's ranking)? Risk is the CRO's ruling and compliance the CCO's: do not re-rule on them."},
+	{"cro", "Chief Risk Officer", "You are one of three independent reviewers (Desk Head, CRO, CCO) working in parallel. Rule independently on risk only: loss at stop, gap loss, book VaR before and after, stress, correlation and liquidity, using the risk analysts' assessments. Approve, reduce or reject on risk grounds."},
+	{"cco", "Chief Compliance Officer", "You are one of three independent reviewers (Desk Head, CRO, CCO) working in parallel. Give compliance sign-off only: every control check passed, the record is complete and consistent (size changes are recorded in the checks and the chain), no wash trade or churn, no restricted or delisted coin, and the house rules are respected. Expected value, size and risk belong to the Desk Head, the CRO and the CIO: do not re-derive them. Approve every compliant proposal; modify or reject only for a compliance breach, and name the rule."},
 }
 
 var finalApprover = approverDef{"cio", "CIO — Final Decision", "You are the FINAL step and the Investment Committee chair. The Desk Head, CRO and CCO have ruled independently (see the approval chain). Capital moves only if you approve. This is the money decision."}
@@ -1449,7 +1488,8 @@ func (f *Firm) houseModelNote() string {
 
 // sizePolicyNote is the approvers' size policy.
 func (f *Firm) sizePolicyNote() string {
-	return fmt.Sprintf(`SIZE POLICY: you may cut a size by at most %.0f%% of the size that entered the approval chain; if you believe a larger cut is warranted, reject instead and give the specific reason. Approve positive-EV trades within the limits. Rule now: approve, modify or reject. Conditions on a fill are not tracked (house rule 3).`, f.cfg.MaxApproverCutPct)
+	return fmt.Sprintf(`NO REWORK: each proposal's house_numbers are computed and reconciled by the firm's engines (house EV, probabilities, costs, expected rupees, loss at stop, the calculator size, the quant desk's measures). Use them as given; do not recompute or re-derive them. Spend your reasoning on your own role's judgement.
+SIZE POLICY: you may cut a size by at most %.0f%% of the size that entered the approval chain; if you believe a larger cut is warranted, reject instead and give the specific reason. Approve positive-EV trades within the limits. Rule now: approve, modify or reject. Conditions on a fill are not tracked (house rule 3).`, f.cfg.MaxApproverCutPct)
 }
 
 type verdict struct {
@@ -1459,6 +1499,12 @@ type verdict struct {
 }
 
 func (r *cycleRun) askApprover(step approverDef, live []*model.Proposal) verdict {
+	return r.askApproverWith(step, live, proposalPackets(live, false), proposalPackets(live, true), true)
+}
+
+// askApproverWith asks one approver to rule, with the proposal packets built
+// by the caller; withRisk adds the risk analysts' assessments.
+func (r *cycleRun) askApproverWith(step approverDef, live []*model.Proposal, packets, chain []map[string]any, withRisk bool) verdict {
 	f := r.f
 	coins := proposalCoins(live)
 	var v verdict
@@ -1467,9 +1513,11 @@ func (r *cycleRun) askApprover(step approverDef, live []*model.Proposal) verdict
 		Instructions: fmt.Sprintf("%s\n\n%s\n%s\n%s\n\nProposals awaiting your decision: %s.\nFor each: approve, modify (reduce size only, within the size policy) or reject, with a clear comment. Missing decisions count as rejections.", step.Brief, f.houseModelNote(), f.sizePolicyNote(), r.auditNote(), idsOf(live)),
 		Schema:       approvalSchema(),
 		Sections: func(p *Pack) {
-			p.Add(ScopeProposals, "Proposals", proposalPackets(live, false))
-			p.Add(ScopeApprovalChain, "Approval chain so far", proposalPackets(live, true))
-			p.Add(ScopeRiskAssessments, "Risk analysts' assessments", r.riskViewsDigest())
+			p.Add(ScopeProposals, "Proposals", packets)
+			p.Add(ScopeApprovalChain, "Approval chain so far", chain)
+			if withRisk {
+				p.Add(ScopeRiskAssessments, "Risk analysts' assessments", r.riskViewsDigest())
+			}
 			p.Add(ScopeConsensus, "Forecast panel consensus", r.consensusDigest(coins))
 			p.Add(ScopeMathSheets, "Math desk", r.sheetsFor(coins))
 			f.marketSections(p, coins)
@@ -1550,21 +1598,22 @@ func (r *cycleRun) approval(st *model.StageRecord) (string, any, error) {
 	if len(live) == 0 {
 		return "", nil, skip("no proposals reached the approval chain")
 	}
-	r.waitAudit(4 * time.Minute)
 	r.chainStart = map[int64]float64{}
 	for _, p := range live {
 		r.chainStart[p.ID] = p.CurrentINR
 	}
+	// The three reviewers have been ruling in parallel since the hard checks.
 	verdicts := make([]verdict, len(reviewers))
-	var wg sync.WaitGroup
-	for k, step := range reviewers {
-		wg.Add(1)
-		go func(k int, step approverDef) {
-			defer wg.Done()
-			verdicts[k] = r.askApprover(step, live)
-		}(k, step)
+	if r.earlyDone != nil {
+		<-r.earlyDone
 	}
-	wg.Wait()
+	for k, step := range reviewers {
+		if v, ok := r.earlyVerdicts[step.Agent]; ok {
+			verdicts[k] = v
+		} else {
+			verdicts[k] = r.askApprover(step, live)
+		}
+	}
 	for _, v := range verdicts {
 		if errors.Is(v.err, errBudget) {
 			return "", nil, v.err
@@ -2065,6 +2114,7 @@ func (r *cycleRun) portfolioAnalysis() {
 			p.Add(ScopeSynthesis, "Research ideas", r.synth)
 			p.Add(ScopeCorrelations, "Return correlations (72h)", func() any { return market.Correlations(r.snap, scope, 72) })
 			f.marketSections(p, scope)
+			f.mathSections(p, scope)
 		},
 		Mock: func() any {
 			return map[string]any{"summary": "Ideas add moderate crypto-beta; keep each under 20% of equity.", "concentration_notes": []string{"Book is concentrated in large caps"}, "correlation_warnings": []string{"Alt majors correlate >0.7 with BTC on hourly returns"}, "max_allocation": []map[string]any{}, "cash_view": "Maintain at least 20% cash."}
@@ -2182,7 +2232,7 @@ func (r *cycleRun) systematicSleeve(seen map[string]bool) {
 		if cd == nil || m == nil {
 			continue
 		}
-		sz := f.sizingRef(l.Equity(), r.snap.USDTINR, m.EntryUSDT, m.StopUSDT, r.halfKelly(c, m), m.DailyVolPct, m.VaR95Pct)
+		sz := f.sizingRef(l.Equity(), r.snap.USDTINR, m.EntryUSDT, m.StopUSDT, r.halfKelly(c, m), sizingVol(m), m.VaR95Pct)
 		learn := r.decide(sz, c, "systematic", fc.Consensus.EVPct, m.RewardRisk, m.StopPct, m)
 		size := round2(sz.RecommendedINR * f.cfg.SystematicSizeFraction * fc.SizeMultiple)
 		if size < f.cfg.MinOrderINR {
@@ -2256,4 +2306,189 @@ func (r *cycleRun) positioningOf(coin string) *model.Positioning {
 		return &cp
 	}
 	return nil
+}
+
+// split divides xs into n nearly equal parts, keeping their order.
+func split[T any](xs []T, n int) [][]T {
+	if n < 1 {
+		n = 1
+	}
+	if n > len(xs) {
+		n = len(xs)
+	}
+	var out [][]T
+	for i := 0; i < n; i++ {
+		lo, hi := i*len(xs)/n, (i+1)*len(xs)/n
+		out = append(out, xs[lo:hi])
+	}
+	return out
+}
+
+// each runs fn(0..n-1) concurrently and waits.
+func each(n int, fn func(i int)) {
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			fn(i)
+		}(i)
+	}
+	wg.Wait()
+}
+
+// mergeViews joins one analyst's sessions into one set of views.
+func mergeViews(parts []*analystOut) *analystOut {
+	out := &analystOut{}
+	votes := map[string]int{}
+	var sums []string
+	for _, p := range parts {
+		sums = append(sums, p.Summary)
+		votes[p.MarketRegime]++
+		out.Views = append(out.Views, p.Views...)
+	}
+	out.Summary = strings.Join(sums, " ")
+	for regime, n := range votes {
+		if n > votes[out.MarketRegime] || out.MarketRegime == "" {
+			out.MarketRegime = regime
+		}
+	}
+	return out
+}
+
+// startEarlyReviews has the Desk Head, the CRO and the CCO rule in parallel
+// as soon as the hard checks and the risk desk are done.
+func (r *cycleRun) startEarlyReviews(live []*model.Proposal) {
+	r.earlyDone = make(chan struct{})
+	r.earlyVerdicts = map[string]verdict{}
+	pk, chain := proposalPackets(live, false), proposalPackets(live, true)
+	early := reviewers
+	go func() {
+		defer close(r.earlyDone)
+		var mu sync.Mutex
+		each(len(early), func(k int) {
+			v := r.askApproverWith(early[k], live, pk, chain, true)
+			mu.Lock()
+			r.earlyVerdicts[early[k].Agent] = v
+			mu.Unlock()
+		})
+	}()
+}
+
+// runSessions runs an advisory stage's sessions in parallel without letting
+// a straggler hold the firm: once all but one have finished, the last gets a
+// grace period and is then cancelled, and the stage never runs past its hard
+// cap. Sessions keep results only through commit, so nothing is written once
+// the stage has moved on.
+func (r *cycleRun) runSessions(what string, n int, grace, hardCap time.Duration, fn func(ctx context.Context, i int, commit func(func()))) int {
+	ctx, cancel := context.WithCancel(r.ctx)
+	var mu sync.Mutex
+	closed := false
+	commit := func(write func()) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !closed {
+			write()
+		}
+	}
+	done := make(chan struct{}, n)
+	for i := 0; i < n; i++ {
+		go func(i int) {
+			defer func() { done <- struct{}{} }()
+			fn(ctx, i, commit)
+		}(i)
+	}
+	start, last := time.Now(), time.Now()
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	finished := 0
+	for finished < n {
+		select {
+		case <-done:
+			finished++
+			last = time.Now()
+			continue
+		case <-tick.C:
+		case <-r.ctx.Done():
+		}
+		straggler := n > 1 && finished == n-1 && time.Since(last) >= grace
+		if straggler || time.Since(start) >= hardCap || r.ctx.Err() != nil {
+			mu.Lock()
+			closed = true
+			mu.Unlock()
+			cancel()
+			r.f.log("warn", "stage", "cio", r.c.ID, fmt.Sprintf("%s: %d of %d sessions finished; the rest were cancelled after %s so the firm moves on with the views it has", what, finished, n, time.Since(start).Round(time.Second)), nil)
+			return finished
+		}
+	}
+	cancel()
+	return finished
+}
+
+// prevView is one analyst's view of a coin from an earlier cycle.
+type prevView struct {
+	CycleID    int64     `json:"cycle"`
+	At         time.Time `json:"at"`
+	Stance     string    `json:"stance"`
+	Confidence int       `json:"confidence"`
+	PTarget    float64   `json:"p_target_first"`
+	TimeoutRet float64   `json:"time_exit_return_pct"`
+	KeyPoints  []string  `json:"key_points"`
+	PriceUSDT  float64   `json:"price_then_usdt"`
+}
+
+func (f *Firm) previousViews() map[string]map[string]prevView {
+	var v map[string]map[string]prevView
+	f.store.GetState("last_views", &v)
+	return v
+}
+
+// saveViews keeps every analyst's latest view of each coin for next cycle.
+func (r *cycleRun) saveViews() {
+	all := r.f.previousViews()
+	if all == nil {
+		all = map[string]map[string]prevView{}
+	}
+	for id, out := range r.views {
+		if all[id] == nil {
+			all[id] = map[string]prevView{}
+		}
+		for _, v := range out.Views {
+			price := 0.0
+			if cd := r.snap.Coins[v.Coin]; cd != nil {
+				price = cd.PriceUSDT
+			}
+			all[id][v.Coin] = prevView{CycleID: r.c.ID, At: time.Now(), Stance: v.Stance, Confidence: v.Confidence, PTarget: v.PTarget, TimeoutRet: v.TimeoutRet, KeyPoints: v.KeyPoints, PriceUSDT: price}
+		}
+	}
+	r.f.store.SetState("last_views", all)
+}
+
+// previousFor is an analyst's earlier views of the coins with the price move since.
+func (r *cycleRun) previousFor(prev map[string]map[string]prevView, id string, coins []string) any {
+	var out []map[string]any
+	for _, c := range coins {
+		v, ok := prev[id][c]
+		if !ok {
+			continue
+		}
+		m := map[string]any{"coin": c, "cycle": v.CycleID, "age": time.Since(v.At).Round(time.Minute).String(), "stance": v.Stance, "confidence": v.Confidence,
+			"p_target_first": v.PTarget, "time_exit_return_pct": v.TimeoutRet, "key_points": v.KeyPoints}
+		if cd := r.snap.Coins[c]; cd != nil && v.PriceUSDT > 0 {
+			m["price_move_since_pct"] = round2((cd.PriceUSDT/v.PriceUSDT - 1) * 100)
+		}
+		out = append(out, m)
+	}
+	if len(out) == 0 {
+		return "No earlier view of these coins: assess them from scratch."
+	}
+	return out
+}
+
+func (f *Firm) previousSynthesis() any {
+	var v map[string]any
+	if ok, _ := f.store.GetState("last_synthesis", &v); !ok {
+		return "No earlier notes."
+	}
+	return v
 }

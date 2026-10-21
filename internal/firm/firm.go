@@ -260,7 +260,7 @@ func (f *Firm) log(level, kind, agent string, cycle int64, msg string, data any)
 // along the reporting line; bulletins, directives, alerts and lessons go to
 // everyone.
 func (f *Firm) memo(cycle int64, from, to, kind, subject, body, coin, ref string) *model.Memo {
-	if to != "all" && to != "" && from != "" {
+	if to != "all" && to != "" && from != "" && kind != "note" {
 		if f.org.Manager(from) != to && f.org.Manager(to) != from && !f.org.IsAbove(from, to) && !f.org.IsAbove(to, from) {
 			f.log("warn", "access", from, cycle, fmt.Sprintf("Memo from %s to %s blocked: not on the same reporting line", from, to), nil)
 			return nil

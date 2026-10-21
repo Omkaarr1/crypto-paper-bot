@@ -2,11 +2,9 @@ package firm
 
 import (
 	"fmt"
-	"hash/fnv"
 	"math"
 	"math/rand"
 	"sort"
-	"time"
 
 	"cryptofirm/internal/market"
 	"cryptofirm/internal/model"
@@ -53,7 +51,8 @@ func setupStates(cs []market.Candle) []setupState {
 
 type passageStats struct {
 	N, Target, Stop int
-	EVSum           float64
+	Indep           int // samples whose windows do not overlap
+	EVSum, EVSq     float64
 	FwdSum, FwdUp   float64
 }
 
@@ -80,12 +79,18 @@ func passage(cs []market.Candle, i int, sp, tp float64, h int) (hitT, hitS bool,
 
 func collect(cs []market.Candle, states []setupState, match func(setupState) bool, sp, tp float64, h int) passageStats {
 	var ps passageStats
+	free := 0 // next hour whose window does not overlap a counted one
 	for i := setupWarmup; i+h < len(cs) && i+24 < len(cs); i++ {
 		if !match(states[i]) {
 			continue
 		}
 		ps.N++
+		if i >= free {
+			ps.Indep++
+			free = i + h
+		}
 		t, s, out := passage(cs, i, sp, tp, h)
+		ps.EVSq += out * out
 		if t {
 			ps.Target++
 		}
@@ -145,6 +150,11 @@ func setupBacktest(m *model.MathSheet, cs []market.Candle, sp, tp float64, h int
 	m.SetupTargetFirst = round3(float64(ps.Target) / n)
 	m.SetupStopFirst = round3(float64(ps.Stop) / n)
 	m.SetupEVPct = round2(ps.EVSum / n * 100)
+	m.SetupIndependent = ps.Indep
+	if ps.N > 1 {
+		mean := ps.EVSum / n
+		m.SetupSDPct = round2(math.Sqrt(math.Max(0, ps.EVSq/n-mean*mean)) * 100)
+	}
 	m.SetupFwd24Mean = round2(ps.FwdSum / n * 100)
 	m.SetupFwd24Up = round3(ps.FwdUp / n)
 	if base.N > 0 {
@@ -532,9 +542,7 @@ func (f *Firm) optimizeLevels(cd *market.CoinData, hist []market.Candle) *model.
 	// riding the last few weeks' trend.
 	dcs := detrend(cs, 1-f.cfg.DriftShrink)
 	setupIdx, _ := matchIndices(dcs, h)
-	hh := fnv.New64a()
-	hh.Write([]byte(cd.Coin))
-	rng := rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(hh.Sum64())))
+	rng := rand.New(rand.NewSource(inputSeed(cd.Coin, cs, float64(h))))
 	fees := f.costPct(cd)
 	sigmaH := hourly * math.Sqrt(float64(h)) // % move of one σ over the holding period
 	var cells, loose []model.GridCell

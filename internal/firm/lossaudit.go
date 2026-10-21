@@ -343,6 +343,9 @@ func (f *Firm) forensics(ctx context.Context, eps []episode) map[string]any {
 		if ps := f.pricePath(ctx, pos.Coin, pos.OpenedAt, time.Time{}, pos.AvgEntryUSDT, pos.StopUSDT, pos.TargetUSDT, 0); ps != nil {
 			rec["price_path_so_far"] = ps
 		}
+		if hv := f.holdValue(pos.Coin); hv != nil {
+			rec["holding_as_it_stands"] = hv
+		}
 		open = append(open, rec)
 	}
 	return map[string]any{"closed_positions": closed, "open_losing_positions": open,
@@ -514,7 +517,7 @@ func (r *cycleRun) lossAudit() (string, any, error) {
 	dossier := f.forensics(r.ctx, L.Episodes)
 	var out lossAuditOut
 	res, err := f.callAgent(r.ctx, callSpec{
-		Agent: "loss_auditor", Stage: "learning", Task: "Loss audit", CycleID: r.c.ID, Focus: union(losers, proposalCoinsOfEpisodes(L.Episodes)),
+		Agent: "loss_auditor", Stage: "loss_audit", Task: "Loss audit", CycleID: r.c.ID, Focus: union(losers, proposalCoinsOfEpisodes(L.Episodes)),
 		Instructions: fmt.Sprintf(`Audit the firm's losses (%s). Gather the evidence from the forensic record and find out what went wrong and why, loss by loss:
 - Decision time: house EV, consensus probabilities, confirmations that failed, panel stances, regime, extension vs EMA50, volatility, reward:risk, sizing, the approval chain and the risk notes.
 - What happened: the price path (best and worst while held, whether the target or the stop traded), the exit reason, the 24 hours after the exit (did the target trade after an early exit? did the price keep falling?), BTC's move, and the cost attribution.
@@ -687,53 +690,22 @@ func (f *Firm) broadcastAudit(cycle int64, a *lossAuditOut, reportID int64) {
 	}
 }
 
-// startLearning runs the learning stage: the learner and the decider at
-// once, then the loss audit in the background. The PM and the approvers
-// wait for the audit; research does not.
-func (r *cycleRun) startLearning(i int) {
-	f, c := r.f, r.c
-	r.mu.Lock()
-	now := time.Now()
-	c.Stages[i].Status, c.Stages[i].StartedAt = "running", &now
-	r.auditDone = make(chan struct{})
-	r.mu.Unlock()
-	r.publish()
-	f.log("info", "stage", stageDefs[i].Lead, c.ID, "Stage started: "+c.Stages[i].Name, nil)
-	head := r.learnAndDecide()
-	go func() {
-		defer close(r.auditDone)
-		var sum string
-		var out any
-		var err error
-		func() {
-			defer func() {
-				if p := recover(); p != nil {
-					err = fmt.Errorf("loss audit crashed: %v", p)
-				}
-			}()
-			sum, out, err = r.lossAudit()
-		}()
-		if err == nil {
-			sum = head + " · " + sum
-		}
-		r.finishStage(i, sum, out, err)
-	}()
+// learningStage trains the outcome learner and sets the recovery plan. Both
+// are deterministic and fast, so every later stage sizes with them.
+func (r *cycleRun) learningStage(st *model.StageRecord) (string, any, error) {
+	return r.learnAndDecide(), nil, nil
 }
 
-// waitAudit waits for this cycle's loss audit, at most d.
-func (r *cycleRun) waitAudit(d time.Duration) {
+// lossAuditStage runs after settlement, on everything that closed this
+// cycle, so the next cycle's PM, approvers and leadership start with it.
+func (r *cycleRun) lossAuditStage(st *model.StageRecord) (string, any, error) {
+	L, plan := trainLearner(r.f.episodes()), r.f.recoveryPlan()
 	r.mu.Lock()
-	ch := r.auditDone
+	r.learner, r.recovery = L, plan
 	r.mu.Unlock()
-	if ch == nil {
-		return
-	}
-	select {
-	case <-ch:
-	case <-time.After(d):
-		r.f.log("warn", "stage", "loss_auditor", r.c.ID, "Loss audit still running: deciding with the previous audit", nil)
-	case <-r.ctx.Done():
-	}
+	sum, out, err := r.lossAudit()
+	r.saveDigest()
+	return sum, out, err
 }
 
 // learningBrief is what managers, approvers and the auditor see of the

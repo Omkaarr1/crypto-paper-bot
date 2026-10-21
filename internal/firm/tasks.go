@@ -66,6 +66,7 @@ func (f *Firm) runTask(ctx context.Context, t *model.Task, focus []string, extra
 		Schema:       followUpSchema(),
 		Sections: func(p *Pack) {
 			f.marketSections(p, focus)
+			f.mathSections(p, focus)
 			if extra != nil {
 				extra(p)
 			}
@@ -107,6 +108,11 @@ func (f *Firm) marketSections(p *Pack, focus []string) {
 	p.Add(ScopeMarketSnapshot, "Market data", func() any { return coinPackets(snap, coins) })
 	p.Add(ScopeMarketOrderbook, "Order-book liquidity", func() any { return bookPackets(snap, coins) })
 	p.Add(ScopeQuantScreen, "Quant screen", func() any { return screenPackets(snap, coins) })
+}
+
+// mathSections adds the math engine's sheets for the coins, for calls that
+// do not add their own.
+func (f *Firm) mathSections(p *Pack, coins []string) {
 	if r := f.currentRun(); r != nil {
 		if sheets := r.sheetsFor(coins); len(sheets) > 0 {
 			p.Add(ScopeMathSheets, "Math engine sheets", sheets)

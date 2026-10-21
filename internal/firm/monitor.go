@@ -154,7 +154,15 @@ func (f *Firm) reconcile() map[string]any {
 			breaks = append(breaks, fmt.Sprintf("%s: book holds %.8f with no executions", coin, p.Qty))
 		}
 	}
-	return map[string]any{"executions": len(orders), "rebuilt_cash_inr": round2(cash), "book_cash_inr": round2(l.Cash), "breaks": len(breaks), "details": breaks}
+	// Every open lot is traced to the fill and the approval behind it.
+	lots := f.lotTraces()
+	for coin, lt := range lots {
+		if !lt.Traced {
+			breaks = append(breaks, fmt.Sprintf("%s: fills since the position opened sum to %.8f, book holds %.8f", coin, lt.NetQty, lt.BookQty))
+		}
+	}
+	return map[string]any{"executions": len(orders), "rebuilt_cash_inr": round2(cash), "book_cash_inr": round2(l.Cash), "breaks": len(breaks), "details": breaks,
+		"lot_trace": lots, "lot_trace_note": "Each holding is traced to every buy fill since it opened (order, approval id, time, quantity, cost) less any partial sales; traced=true means the fills sum exactly to the book quantity."}
 }
 
 func priceOr(l *Ledger, coin string) float64 {
@@ -162,4 +170,41 @@ func priceOr(l *Ledger, coin string) float64 {
 		return p.LastINR
 	}
 	return 1
+}
+
+// lotTrace ties a holding to the fills that built it: every buy since the
+// position opened (with the approval behind it) and every partial sale.
+type lotTrace struct {
+	Lots    []map[string]any `json:"lots"`
+	SoldQty float64          `json:"sold_qty"`
+	NetQty  float64          `json:"traced_qty"`
+	BookQty float64          `json:"book_qty"`
+	Traced  bool             `json:"traced"`
+}
+
+func (f *Firm) lotTraces() map[string]*lotTrace {
+	orders, _ := f.store.ListOrders(0, 100000)
+	l := f.book()
+	out := map[string]*lotTrace{}
+	for coin, pos := range l.Positions {
+		lt := &lotTrace{BookQty: pos.Qty}
+		for i := len(orders) - 1; i >= 0; i-- { // oldest first
+			o := orders[i]
+			if o.Coin != coin || o.Status == "rejected" || o.TS.Before(pos.OpenedAt.Add(-time.Second)) {
+				continue
+			}
+			switch o.Side {
+			case "BUY":
+				lt.NetQty += o.FilledQty
+				lt.Lots = append(lt.Lots, map[string]any{"order": o.ID, "approval": o.ProposalID, "filled": o.TS.In(ist).Format("02 Jan 15:04"),
+					"qty": o.FilledQty, "cost_inr": round2(o.NotionalINR + o.FeeINR)})
+			case "SELL":
+				lt.NetQty -= o.FilledQty
+				lt.SoldQty += o.FilledQty
+			}
+		}
+		lt.Traced = math.Abs(lt.NetQty-pos.Qty) <= 1e-9*math.Max(1, pos.Qty)
+		out[coin] = lt
+	}
+	return out
 }

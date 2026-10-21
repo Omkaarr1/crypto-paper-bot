@@ -31,6 +31,9 @@ func (f *Firm) brief(p *Pack, a *Agent, cycle int64, focus []string) {
 	if !p.Add(ScopeBook, "Portfolio book", func() any { return f.bookView() }) {
 		p.Add(ScopeHoldings, "Current holdings", func() any { return f.holdingsView() })
 	}
+	if !p.Add(ScopeBook, "Holdings as they stand (math engine): each position's remaining trade at its own stop, target and time left", func() any { return f.holdingsAsTheyStand() }) {
+		p.Add(ScopeHoldings, "Holdings as they stand (math engine): each position's remaining trade at its own stop, target and time left", func() any { return f.holdingsAsTheyStand() })
+	}
 	p.Add(ScopeRiskLimits, "Risk limits and utilisation", func() any { return f.limitsView(f.book()) })
 	p.Add(ScopePerformance, "Performance metrics", func() any { return f.Metrics() })
 	p.Add(ScopeDecisionHistory, "Decision history: past proposals and outcomes", func() any { return f.decisionHistory(12) })
@@ -156,22 +159,39 @@ func (f *Firm) inboxView(agent string) any {
 	return out
 }
 
+// teamDigest is every agent below a manager, up the whole reporting line:
+// each one's latest work, direct reports first and in full, then each level
+// further down more briefly.
 func (f *Firm) teamDigest(agent string) any {
+	depth := map[string]int{}
+	var walk func(id string, d int)
+	walk = func(id string, d int) {
+		for _, c := range f.org.DirectReports(id) {
+			depth[c] = d
+			walk(c, d+1)
+		}
+	}
+	walk(agent, 1)
 	f.mu.RLock()
 	var notes []workNote
-	for _, id := range f.org.Subtree(agent)[1:] {
+	for id := range depth {
 		if n, ok := f.lastWork[id]; ok {
+			if depth[id] > 1 {
+				n.Summary = truncate(n.Summary, 240)
+			}
 			notes = append(notes, n)
 		}
 	}
 	f.mu.RUnlock()
-	sort.Slice(notes, func(i, j int) bool { return notes[i].TS.After(notes[j].TS) })
-	if len(notes) > 14 {
-		notes = notes[:14]
-	}
+	sort.Slice(notes, func(i, j int) bool {
+		if di, dj := depth[notes[i].Agent], depth[notes[j].Agent]; di != dj {
+			return di < dj
+		}
+		return notes[i].TS.After(notes[j].TS)
+	})
 	var out []map[string]string
 	for _, n := range notes {
-		out = append(out, map[string]string{"agent": f.agentName(n.Agent), "when": n.TS.In(ist).Format("02 Jan 15:04"), "task": n.Task, "summary": n.Summary, "evidence_file": n.Evidence})
+		out = append(out, map[string]string{"agent": f.agentName(n.Agent), "level": fmt.Sprintf("%d below you", depth[n.Agent]), "when": n.TS.In(ist).Format("02 Jan 15:04"), "task": n.Task, "summary": n.Summary, "evidence_file": n.Evidence})
 	}
 	if len(out) == 0 {
 		return "No work recorded by your team yet."
@@ -275,9 +295,10 @@ func (f *Firm) lessonsView(n int) any {
 func (f *Firm) bookView() any {
 	l := f.book()
 	eq := l.Equity()
+	lots := f.lotTraces()
 	var pos []map[string]any
 	for _, p := range l.sortedPositions() {
-		pos = append(pos, map[string]any{
+		pos = append(pos, map[string]any{"lots": lots[p.Coin],
 			"coin": p.Coin, "qty": p.Qty, "avg_entry_usdt": p.AvgEntryUSDT, "last_usdt": p.LastUSDT,
 			"value_inr": round2(p.ValueINR), "cost_basis_inr": round2(p.CostBasisINR), "unrealized_inr": round2(p.UnrealizedINR),
 			"unrealized_pct": round2(p.UnrealizedPct), "stop_usdt": p.StopUSDT, "target_usdt": p.TargetUSDT,

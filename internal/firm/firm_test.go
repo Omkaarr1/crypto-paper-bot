@@ -641,7 +641,7 @@ func (r *fillerRunner) Run(ctx context.Context, req llm.Request) (*llm.Result, e
 }
 
 func TestPlaceholderOutputIsRetriedForAnyAgent(t *testing.T) {
-	for _, agent := range []string{"ceo", "technical_analyst_1", "market_risk"} {
+	for _, agent := range []string{"ceo", "technical_analyst_1", "cco"} {
 		f := newTestFirm(t)
 		fr := &fillerRunner{}
 		f.runner = fr
@@ -720,11 +720,11 @@ func TestApprovalLogTense(t *testing.T) {
 
 func TestLearnerStaysNeutralWithoutEvidence(t *testing.T) {
 	L := trainLearner(nil)
-	s := L.score(learnX(0.8, 0.7, 2.2, 1.5, 5, "risk_on", "pm", false), 0.2)
+	s := L.score(learnX(0.8, 0.7, 2.2, 1.5, 5, "risk_on", "pm", false, nil), 0.2)
 	if s.Multiple != 1 || s.ResidualR != 0 {
 		t.Errorf("no history must leave the size alone: %+v", s)
 	}
-	one := []episode{{X: learnX(0.5, 0.6, 2, 2, 4, "", "pm", false), Residual: -2}}
+	one := []episode{{X: learnX(0.5, 0.6, 2, 2, 4, "", "pm", false, nil), Residual: -2}}
 	if m := trainLearner(one).score(one[0].X, 0.1).Multiple; m < 0.9 {
 		t.Errorf("one bad trade must barely move the size, got ×%.2f", m)
 	}
@@ -735,12 +735,12 @@ func TestLearnerLearnsALosingSetup(t *testing.T) {
 	var eps []episode
 	for i := 0; i < 60; i++ {
 		ext := rng.Float64()*4 - 2 // z vs EMA50
-		x := learnX(0.6, 0.6, 2, ext, 4, "neutral", "pm", false)
+		x := learnX(0.6, 0.6, 2, ext, 4, "neutral", "pm", false, nil)
 		eps = append(eps, episode{X: x, Residual: -0.8*x[4] + rng.NormFloat64()*0.3})
 	}
 	L := trainLearner(eps)
-	chase := L.score(learnX(0.6, 0.6, 2, 3, 4, "neutral", "pm", false), 0.15)
-	dip := L.score(learnX(0.6, 0.6, 2, -3, 4, "neutral", "pm", false), 0.15)
+	chase := L.score(learnX(0.6, 0.6, 2, 3, 4, "neutral", "pm", false, nil), 0.15)
+	dip := L.score(learnX(0.6, 0.6, 2, -3, 4, "neutral", "pm", false, nil), 0.15)
 	if chase.Multiple >= 0.85 || dip.Multiple <= 1.1 {
 		t.Errorf("extended entries lost money, so they should be cut and dips kept: chase ×%.2f, dip ×%.2f (weights %v)", chase.Multiple, dip.Multiple, L.Mean)
 	}
@@ -1072,5 +1072,249 @@ func TestClearedExitIsOnlyASellThatPassedTheHardChecks(t *testing.T) {
 	fail := []model.Approval{{AgentID: "risk_engine", Decision: "fail"}}
 	if !clearedExit(&model.Proposal{Action: "SELL", Approvals: pass}) || clearedExit(&model.Proposal{Action: "SELL", Approvals: fail}) || clearedExit(&model.Proposal{Action: "BUY", Approvals: pass}) {
 		t.Error("only a sell that passed the risk engine had its capacity counted for later buys")
+	}
+}
+
+func TestHoldingIsValuedAtItsOwnLevelsAndTimeLeft(t *testing.T) {
+	f := newTestFirm(t)
+	snap := testSnapshot()
+	cd := snap.Coins["SOL"]
+	px := cd.PriceUSDT
+	pos := &model.Position{Coin: "SOL", StopUSDT: px * 0.97, TargetUSDT: px * 1.06, TimeStopAt: time.Now().Add(6 * time.Hour)}
+	hv := f.holdValueOf(pos, cd, nil)
+	if hv.HoursLeft != 6 || hv.ToStopPct > -2.9 || hv.ToTargetPct < 5.9 {
+		t.Fatalf("valued on its own stop, target and the 6 hours left: %+v", hv)
+	}
+	if s := hv.PTarget + hv.PStop + hv.PTimeExit; s < 0.98 || s > 1.02 {
+		t.Errorf("the three endings must sum to 1: %.3f", s)
+	}
+	if math.Abs(hv.NetEVPct-(hv.GrossEVPct-hv.ExitCostPct)) > 0.011 || (hv.GrossEVPct > 0) != strings.HasPrefix(hv.Verdict, "hold") {
+		t.Errorf("hold exactly while the expected return before costs is positive: %+v", hv)
+	}
+	// The panel's tilt at template levels carries onto the position's levels.
+	before := hv.PTarget
+	tiltHold(hv, &model.Forecast{Base: model.OutcomeProbs{PTarget: 0.30}, Consensus: model.OutcomeProbs{PTarget: 0.45}})
+	if !hv.PanelTilt || hv.PTarget <= before {
+		t.Errorf("a bullish panel must raise the holding's target probability: %.3f → %.3f", before, hv.PTarget)
+	}
+	through := f.holdValueOf(&model.Position{Coin: "SOL", StopUSDT: px * 1.01, TargetUSDT: px * 1.2}, cd, nil)
+	if through.PTarget != 0 || !strings.Contains(through.Verdict, "position monitor") {
+		t.Errorf("a holding already through its stop is the monitor's: %+v", through)
+	}
+}
+
+func TestReportsTravelUpTheLine(t *testing.T) {
+	f := newTestFirm(t)
+	for _, id := range []string{"quant_researcher", "execution_trader", "ceo", "cio", "cro", "head_research", "pm"} {
+		if !f.gate.Allowed(id, ScopeTeamDigest) {
+			t.Errorf("%s manages a team and must see its work", id)
+		}
+	}
+	now := time.Now()
+	for i, id := range []string{"settlement", "trade_capture", "reconciliation", "pnl_controller", "treasury", "sre", "data_quality", "market_data_engineer",
+		"tca_analyst", "execution_engine", "signal_engine", "math_engine", "risk_engine", "compliance_monitor", "calibration_analyst"} {
+		f.lastWork[id] = workNote{TS: now.Add(time.Duration(i) * time.Second), Agent: id, Task: "t", Summary: "deep work"}
+	}
+	f.lastWork["cio"] = workNote{TS: now.Add(-time.Hour), Agent: "cio", Task: "Final decision", Summary: "approved two buys"}
+	digest := fmt.Sprint(f.teamDigest("ceo"))
+	if !strings.Contains(digest, "approved two buys") {
+		t.Errorf("a manager sees every direct report's latest work before deeper notes: %s", digest)
+	}
+}
+
+func TestSessionsSplitEvenlyAndMergeBack(t *testing.T) {
+	coins := []string{"A", "B", "C", "D", "E", "F", "G", "H", "I"}
+	parts := split(coins, 2)
+	if len(parts) != 2 || len(parts[0])+len(parts[1]) != 9 || len(parts[0]) < 4 || len(parts[1]) < 4 {
+		t.Fatalf("two near-equal sessions covering every coin: %v", parts)
+	}
+	if len(split([]string{"A"}, 3)) != 1 || len(split(coins, 0)) != 1 {
+		t.Error("never more sessions than coins, never fewer than one")
+	}
+	m := mergeViews([]*analystOut{
+		{Summary: "first", MarketRegime: "risk_on", Views: []analystView{{Coin: "A"}, {Coin: "B"}}},
+		{Summary: "second", MarketRegime: "risk_on", Views: []analystView{{Coin: "C"}}},
+	})
+	if len(m.Views) != 3 || m.MarketRegime != "risk_on" || !strings.Contains(m.Summary, "second") {
+		t.Errorf("one analyst's sessions merge into one set of views: %+v", m)
+	}
+}
+
+func TestLossAuditRunsAfterSettlementForTheNextCycle(t *testing.T) {
+	idx := map[string]int{}
+	for i, d := range stageDefs {
+		idx[d.Key] = i
+	}
+	if !(idx["settlement"] < idx["loss_audit"] && idx["loss_audit"] < idx["reporting"] && idx["learning"] < idx["portfolio"]) {
+		t.Errorf("stage order %v: the audit follows settlement and precedes the reports", idx)
+	}
+}
+
+func TestEveryHoldingIsTracedToItsFillsAndApprovals(t *testing.T) {
+	f := newTestFirm(t)
+	opened := time.Now().Add(-2 * time.Hour)
+	for _, o := range []*model.Order{
+		{ProposalID: 5, Coin: "ZRO", Side: "BUY", Status: "filled", FilledQty: 2000, NotionalINR: 4995, FeeINR: 5, TS: opened},
+		{ProposalID: 33, Coin: "ZRO", Side: "BUY", Status: "filled", FilledQty: 1500, NotionalINR: 3496, FeeINR: 4, TS: opened.Add(time.Hour)},
+		{ProposalID: 40, Coin: "ZRO", Side: "SELL", Status: "filled", FilledQty: 500, TS: opened.Add(90 * time.Minute)},
+	} {
+		f.store.CreateOrder(o)
+	}
+	f.ledger.Positions["ZRO"] = &model.Position{Coin: "ZRO", Qty: 3000, OpenedAt: opened, ProposalID: 33}
+	lt := f.lotTraces()["ZRO"]
+	if lt == nil || !lt.Traced || len(lt.Lots) != 2 || lt.Lots[0]["approval"] != int64(5) || lt.SoldQty != 500 {
+		t.Fatalf("the ₹5,000 first lot and the ₹3,500 add are both traced to their approvals: %+v", lt)
+	}
+	f.ledger.Positions["ZRO"].Qty = 3100
+	if rec := f.reconcile(); rec["breaks"].(int) == 0 {
+		t.Error("a holding its fills do not explain is a reconciliation break")
+	}
+}
+
+func TestAStragglerSessionCannotHoldTheFirm(t *testing.T) {
+	f := newTestFirm(t)
+	r := &cycleRun{f: f, ctx: context.Background(), c: &model.Cycle{ID: 1}}
+	var got []int
+	var cancelled bool
+	start := time.Now()
+	finished := r.runSessions("Test", 3, 300*time.Millisecond, time.Minute, func(ctx context.Context, i int, commit func(func())) {
+		if i == 2 { // the straggler: runs until cancelled, then tries to write late
+			<-ctx.Done()
+			cancelled = true
+			commit(func() { got = append(got, i) })
+			return
+		}
+		commit(func() { got = append(got, i) })
+	})
+	if finished != 2 || len(got) != 2 || time.Since(start) > 5*time.Second {
+		t.Fatalf("two sessions kept, the straggler cut after its grace: finished %d, kept %v, took %s", finished, got, time.Since(start))
+	}
+	time.Sleep(50 * time.Millisecond)
+	if !cancelled || len(got) != 2 {
+		t.Errorf("the straggler is cancelled and its late result discarded: cancelled=%v kept=%v", cancelled, got)
+	}
+	if n := r.runSessions("All", 4, time.Second, time.Minute, func(ctx context.Context, i int, commit func(func())) {}); n != 4 {
+		t.Errorf("when every session finishes the stage waits for all: %d", n)
+	}
+}
+
+// ---------- Quant desk ----------
+
+func TestQuantDeskFormulas(t *testing.T) {
+	// Rogers–Satchell: flat open/close with ±1% wicks is √(ln²1.01 + ln²0.99) per hour.
+	var flat []market.Candle
+	for i := 0; i < 50; i++ {
+		flat = append(flat, market.Candle{Open: 100, High: 101, Low: 99, Close: 100})
+	}
+	near(t, "Rogers–Satchell hourly vol", rogersSatchell(flat), math.Sqrt(math.Log(1.01)*math.Log(1.01)+math.Log(0.99)*math.Log(0.99)), 1e-9)
+
+	// Variance ratio: ≈1 for a random walk, >1 for trending, <1 for reverting returns.
+	rng := rand.New(rand.NewSource(3))
+	ar := func(phi float64) []float64 {
+		r, prev := make([]float64, 2000), 0.0
+		for i := range r {
+			prev = phi*prev + rng.NormFloat64()*0.01
+			r[i] = prev
+		}
+		return r
+	}
+	if vr, z := varianceRatio(ar(0), 6); math.Abs(vr-1) > 0.15 || math.Abs(z) > 2.5 {
+		t.Errorf("random walk VR(6) %.2f z %.1f, want ≈1", vr, z)
+	}
+	if vr, z := varianceRatio(ar(0.3), 6); vr < 1.3 || z < 3 {
+		t.Errorf("trending returns VR(6) %.2f z %.1f, want clearly >1", vr, z)
+	}
+	if vr, z := varianceRatio(ar(-0.3), 6); vr > 0.8 || z > -3 {
+		t.Errorf("reverting returns VR(6) %.2f z %.1f, want clearly <1", vr, z)
+	}
+
+	// Momentum, liquidity and the noise-hit chance of the stop.
+	up := trend(800, 0.002, 0.004, 9)
+	q := quantMetrics(up, up, 50e6)
+	if q.MomScore <= 0.2 || q.Mom7d <= 0 || q.Liquidity != "normal" || q.HoursUsed != 720 || math.Abs(q.BetaBTC-1) > 0.01 {
+		t.Errorf("a steady uptrend has positive momentum, β 1 to itself and normal liquidity at $50M: %+v", q)
+	}
+	m := &model.MathSheet{StopPct: q.DailyVolPct, HorizonHours: 48, SetupSamples: 100, SetupIndependent: 25, SetupEVPct: 1.2, SetupSDPct: 5, CostPct: 0.2}
+	tq := forTrade(q, m)
+	near(t, "a stop one daily σ away is touched by a driftless day 2Φ(−1) of the time", tq.NoiseStopProb, 0.317, 0.002)
+	near(t, "edge after costs t = (1.2 − 0.2) / (5/√25 independent samples)", tq.EdgeT, 1, 1e-9)
+	if sizingVol(&model.MathSheet{DailyVolPct: 4, Quant: &model.QuantMetrics{EWMAVolDailyPct: 6}}) != 6 {
+		t.Error("the calculator sizes on the volatility forecast")
+	}
+}
+
+func TestQuantAnalystsAreDeterministicAndQuoteOneSize(t *testing.T) {
+	f := newTestFirm(t)
+	snap := testSnapshot()
+	cd := snap.Coins["SOL"]
+	px := cd.PriceUSDT
+	m := f.mathSheet(cd, cd.Candles, px, px*0.95, px*1.1, 0, 0, "test")
+	r := &cycleRun{f: f, ctx: context.Background(), c: &model.Cycle{ID: 1}, snap: snap, sheets: map[string]*model.MathSheet{"SOL": m},
+		hist: map[string][]market.Candle{"SOL": cd.Candles, "BTC": snap.Coins["BTC"].Candles}, forecasts: map[string]*model.Forecast{}}
+	r.measureSheets()
+	if m.Quant == nil || m.Quant.HoursUsed == 0 {
+		t.Fatal("every sheet carries the quant desk's measures")
+	}
+	a, b := r.quantViews([]string{"SOL"}), r.quantViews([]string{"SOL"})
+	sizes := map[float64]bool{}
+	for id, out := range a {
+		if len(out.Views) != 1 || out.Views[0].MechanicalView == "" || fmt.Sprint(out.Views) != fmt.Sprint(b[id].Views) {
+			t.Errorf("%s: one deterministic view per idea: %+v", id, out.Views)
+		}
+		sizes[out.Views[0].MaxSizePct] = true
+	}
+	if len(a) != 3 || len(sizes) != 1 {
+		t.Errorf("three analysts, one calculator size between them: %d analysts, sizes %v", len(a), sizes)
+	}
+	if f.org.Get("math_analyst_1").Kind != "system" {
+		t.Error("the math analysts are deterministic agents")
+	}
+}
+
+func TestSetupBacktestCountsIndependentSamples(t *testing.T) {
+	f := newTestFirm(t)
+	cs := trend(1000, 0.0004, 0.006, 21)
+	m := f.mathSheet(coinFrom(cs, "X"), cs, cs[len(cs)-1].Close, cs[len(cs)-1].Close*0.96, cs[len(cs)-1].Close*1.08, 0, 0, "t")
+	if m.SetupSamples == 0 || m.SetupIndependent == 0 || m.SetupIndependent > m.SetupSamples || m.SetupIndependent > len(cs)/m.HorizonHours+1 || m.SetupSDPct <= 0 {
+		t.Errorf("overlapping 48h windows are one sample each: %d matches, %d independent, sd %.2f%%", m.SetupSamples, m.SetupIndependent, m.SetupSDPct)
+	}
+}
+
+func TestNotesReachAnyColleagueAndManagersSeeTheirWholeOrg(t *testing.T) {
+	f := newTestFirm(t)
+	if m := f.memo(1, "macro_analyst", "cro", "note", "BTC dominance", "rising 0.8pp today", "", ""); m == nil {
+		t.Error("a note crosses departments, like an email in a real firm")
+	}
+	if m := f.memo(1, "macro_analyst", "cro", "memo", "x", "y", "", ""); m != nil {
+		t.Error("formal memos still follow the reporting line")
+	}
+	for i, id := range []string{"market_data_engineer", "settlement", "math_analyst_1", "news_officer", "cio"} {
+		f.lastWork[id] = workNote{TS: time.Now().Add(time.Duration(i) * time.Second), Agent: id, Task: "t", Summary: strings.Repeat("detail ", 60)}
+	}
+	digest := fmt.Sprint(f.teamDigest("board"))
+	for _, name := range []string{"Market Data Engineer", "Settlement Analyst", "Math Analyst", "News & Incident Officer", "Chief Investment Officer"} {
+		if !strings.Contains(digest, name) {
+			t.Errorf("the Board sees %s's work too: %.300s", name, digest)
+		}
+	}
+}
+
+func TestSameInputsGiveTheSameNumbers(t *testing.T) {
+	f := newTestFirm(t)
+	cs := trend(600, 0.0003, 0.007, 31)
+	cd := coinFrom(cs, "X")
+	px := cd.PriceUSDT
+	a := f.mathSheet(cd, cs, px, px*0.96, px*1.08, 0, 0, "t")
+	b := f.mathSheet(cd, cs, px, px*0.96, px*1.08, 0, 0, "t")
+	if a.MCProbTarget != b.MCProbTarget || a.MCExpReturnPct != b.MCExpReturnPct || a.OpportunityScore != b.OpportunityScore {
+		t.Errorf("a reproducible engine: run 1 MC %.3f / EV %.2f, run 2 MC %.3f / EV %.2f", a.MCProbTarget, a.MCExpReturnPct, b.MCProbTarget, b.MCExpReturnPct)
+	}
+	o1, o2 := f.optimizeLevels(cd, cs), f.optimizeLevels(cd, cs)
+	if o1.StopUSDT != o2.StopUSDT || o1.TargetUSDT != o2.TargetUSDT || o1.OpportunityScore != o2.OpportunityScore {
+		t.Error("the level optimiser picks the same levels for the same data")
+	}
+	c := f.mathSheet(cd, cs, px, px*0.95, px*1.08, 0, 0, "t")
+	if c.MCProbTarget == a.MCProbTarget && c.MCProbStop == a.MCProbStop {
+		t.Log("different levels may coincide by chance; not an error")
 	}
 }

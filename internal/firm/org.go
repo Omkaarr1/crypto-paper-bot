@@ -436,12 +436,11 @@ func newOrg(modelDefault, modelFinal, effort string, headcount map[string]int) *
 			Responsibilities: []string{"Simulate thousands of bootstrap price paths per trade", "Back-test how often the stop/target pair was hit historically", "Compute EV, Kelly fraction, VaR95/ES95 and ATR multiples"},
 			Scopes:           []string{ScopeMarketSnapshot, ScopeProposals}}),
 	}...)
-	agents = append(agents, team(Agent{ID: "math_analyst", Name: "Math Analyst", Title: "Quantitative Math Analyst", Dept: "quant", ReportsTo: "quant_researcher",
-		Description:      "Gives a purely mechanical, numbers-only view of each trade from the math engine's sheets, ignoring narrative.",
-		Responsibilities: []string{"Interpret simulated and historical hit probabilities", "Judge whether expected value survives costs and estimation error", "Recommend a mechanically justified size, stop and target"},
-		Guidance:         "Be mechanical: no stories, only the mathematics. Treat a disagreement between the simulated and empirical probabilities as estimation risk.",
+	agents = append(agents, team(Agent{ID: "math_analyst", Name: "Math Analyst", Title: "Quant Desk Analyst (deterministic)", Dept: "quant", ReportsTo: "quant_researcher",
+		Description:      "Deterministic quant-desk analytics from the coin data, with a rule-based view of each idea: Probability & EV (edge t-statistic, estimator agreement), Volatility & Tail Risk (Rogers–Satchell and EWMA volatility, regime, tails, downside beta, noise-hit chance of the stop) or Statistical Edge & Regime (variance ratios, volatility-scaled momentum, liquidity-conditioned reversal, MAX, futures crowding).",
+		Responsibilities: []string{"Compute evidence-based measures of every idea from its hourly candles", "Give a rule-based view: favorable, marginal or unfavorable", "Quote the sizing calculator's size so the desk speaks with one number"},
 		Scopes:           []string{ScopeMarketPositioning, ScopeForecastBrief, ScopeConsensus, ScopeMarketSnapshot, ScopeQuantScreen, ScopeCorrelations, ScopeMathSheets}},
-		[]string{"Probability & Expected Value", "Volatility & Tail Risk", "Statistical Edge & Regime"}, hc("math_analyst", 3), llm)...)
+		[]string{"Probability & Expected Value", "Volatility & Tail Risk", "Statistical Edge & Regime"}, hc("math_analyst", 3), sys)...)
 	agents = append(agents, []*Agent{
 		// Risk
 		llm(Agent{ID: "cro", Name: "Chief Risk Officer", Title: "CRO", Dept: "risk", ReportsTo: "ceo", Approver: true,
@@ -451,15 +450,15 @@ func newOrg(modelDefault, modelFinal, effort string, headcount map[string]int) *
 			Scopes:           []string{ScopeRiskAllocation, ScopeMarketNews, ScopeMarketPositioning, ScopeLossAudit, ScopeMathSheets, ScopeMarketOverview, ScopeBook, ScopeRiskLimits, ScopeProposals, ScopeRiskAssessments, ScopeApprovalChain, ScopeConsensus, ScopePerformance, ScopeDecisionHistory, ScopeTeamDigest}}),
 	}...)
 	agents = append(agents, team(Agent{ID: "market_risk", Name: "Market Risk Analyst", Title: "Market Risk Analyst", Dept: "risk", ReportsTo: "cro",
-		Description:      "Evaluates price, volatility and correlation risk of proposals against the book.",
-		Responsibilities: []string{"Estimate loss under stop and gap scenarios", "Check correlation with current holdings", "Recommend approve, reduce or reject"},
+		Description:      "Deterministic: rates each proposal's price, volatility and correlation risk by rule from the risk engine's fitted impact (loss at stop, gap loss, VaR and stress against their limits, correlation, betas) and the quant desk's measures.",
+		Responsibilities: []string{"Rate loss at stop, gap, VaR and stress use against the limits", "Flag correlation with the book, down-market beta and the volatility regime", "Give the CRO the numbers without anyone recomputing them"},
 		Scopes:           []string{ScopeRiskAllocation, ScopeMarketNews, ScopeMarketPositioning, ScopeMarketSnapshot, ScopeCorrelations, ScopeBook, ScopeRiskLimits, ScopeProposals, ScopeMathSheets}},
-		[]string{"Volatility & Gap Risk", "Correlation & Concentration"}, hc("market_risk", 1), llm)...)
+		[]string{"Volatility & Gap Risk", "Correlation & Concentration"}, hc("market_risk", 1), sys)...)
 	agents = append(agents, team(Agent{ID: "liquidity_risk", Name: "Liquidity Risk Analyst", Title: "Liquidity Risk Analyst", Dept: "risk", ReportsTo: "cro",
-		Description:      "Assesses whether positions can be entered and exited under normal and stressed conditions.",
-		Responsibilities: []string{"Compare order size with order-book depth", "Estimate exit cost under stress", "Recommend size limits"},
+		Description:      "Deterministic: compares each order with the order book (share of the depth within 1% of mid, spread, Amihud price impact) and caps any order above 20% of the exit depth.",
+		Responsibilities: []string{"Compare order size with order-book depth", "Estimate price impact", "Cap orders above 20% of the exit depth"},
 		Scopes:           []string{ScopeMarketPositioning, ScopeMarketSnapshot, ScopeMarketOrderbook, ScopeBook, ScopeProposals}},
-		nil, hc("liquidity_risk", 1), llm)...)
+		nil, hc("liquidity_risk", 1), sys)...)
 	agents = append(agents, []*Agent{
 		sys(Agent{ID: "risk_engine", Name: "Pre-Trade Risk Engine", Title: "Risk Systems", Dept: "risk", ReportsTo: "cro",
 			Description:      "Hard pre-trade limits that no agent can override: sizing caps, stop validity, exposure, drawdown kill-switch.",
@@ -583,9 +582,15 @@ func newOrg(modelDefault, modelFinal, effort string, headcount map[string]int) *
 		if a.Role == "" {
 			a.Role = a.ID
 		}
-		sort.Strings(a.Scopes)
 		o.byID[a.ID] = a
 		o.state[a.ID] = &AgentState{State: "idle"}
+	}
+	// Every AI manager sees its team's work: reports travel up the line.
+	for _, a := range agents {
+		if a.Kind == "llm" && len(o.DirectReports(a.ID)) > 0 {
+			a.Scopes = appendUnique(a.Scopes, ScopeTeamDigest)
+		}
+		sort.Strings(a.Scopes)
 	}
 	return o
 }

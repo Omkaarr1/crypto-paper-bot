@@ -4,3 +4,4 @@ bin
 firm.env
 *.md
 .git
+tools/

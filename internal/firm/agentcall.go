@@ -45,6 +45,11 @@ type memoEnvelope struct {
 		To          string `json:"to"`
 		Instruction string `json:"instruction"`
 	} `json:"tasks_for_reports"`
+	Notes []struct {
+		To      string `json:"to"`
+		Subject string `json:"subject"`
+		Note    string `json:"note"`
+	} `json:"notes_for_colleagues"`
 }
 
 // llmSubtree returns the LLM agents below id, the people id may task.
@@ -94,6 +99,17 @@ func (f *Firm) callAgent(ctx context.Context, s callSpec, out any) (*callResult,
 			"items": objAll(js{"to": enum("agent id", assignees...), "instruction": str("precise task")})}
 		req = append(req, "tasks_for_reports")
 	}
+	// Any agent may pass a finding to any colleague, as in a real firm.
+	var colleagues []string
+	for _, o := range f.org.Agents {
+		if o.Kind == "llm" && o.ID != a.ID {
+			colleagues = append(colleagues, o.ID)
+		}
+	}
+	sort.Strings(colleagues)
+	props["notes_for_colleagues"] = js{"type": "array", "maxItems": 2, "description": "optional notes to any colleague when a finding or number you have would save them work or change their decision; empty if none",
+		"items": objAll(js{"to": enum("colleague's agent id", colleagues...), "subject": str("one line"), "note": str("the finding, with its numbers")})}
+	req = append(req, "notes_for_colleagues")
 	schema["properties"], schema["required"] = props, req
 
 	var prompt strings.Builder
@@ -103,6 +119,7 @@ func (f *Firm) callAgent(ctx context.Context, s callSpec, out any) (*callResult,
 	if s.AllowTasks && len(assignees) > 0 {
 		prompt.WriteString("\n\nYou may assign up to two follow-up tasks to agents below you in the reporting line (" + strings.Join(assignees, ", ") + ") via tasks_for_reports. Use this only when you genuinely need more evidence; results arrive in your inbox.")
 	}
+	prompt.WriteString("\n\nYou may send up to two notes to any colleague in notes_for_colleagues when a finding or number you have would save them work or change their decision; it lands in their inbox. Leave it empty otherwise.")
 	prompt.WriteString("\n\nRespond with the JSON object only.")
 
 	mock := s.Mock
@@ -124,6 +141,9 @@ func (f *Firm) callAgent(ctx context.Context, s callSpec, out any) (*callResult,
 			}
 			if _, ok := m["tasks_for_reports"]; !ok {
 				m["tasks_for_reports"] = []any{}
+			}
+			if _, ok := m["notes_for_colleagues"]; !ok {
+				m["notes_for_colleagues"] = []any{}
 			}
 			return m
 		}}
@@ -232,6 +252,11 @@ func (f *Firm) callAgent(ctx context.Context, s callSpec, out any) (*callResult,
 		summary += " — " + env.Memo.Body
 	}
 	f.noteWork(a.ID, s.Task, summary, cr.Evidence)
+	for _, n := range env.Notes {
+		if c := f.org.Get(n.To); c != nil && c.ID != a.ID && strings.TrimSpace(n.Note) != "" {
+			f.memo(s.CycleID, a.ID, c.ID, "note", n.Subject, n.Note, "", cr.Evidence)
+		}
+	}
 	if mgr := a.ReportsTo; mgr != "" && env.Memo.Body != "" {
 		f.memo(s.CycleID, a.ID, mgr, "memo", env.Memo.Subject, env.Memo.Body, "", cr.Evidence)
 	} else if a.ID == "board" && env.Memo.Body != "" {

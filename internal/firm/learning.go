@@ -21,7 +21,8 @@ import (
 // from the predicted correction, weighted by how certain it is. With little
 // history the prior holds every multiple at 1.
 
-var learnFeatures = []string{"baseline", "house EV %", "confirmations", "reward:risk", "extension vs EMA50", "daily volatility", "risk-on regime", "systematic sleeve", "add to a holding"}
+var learnFeatures = []string{"baseline", "house EV %", "confirmations", "reward:risk", "extension vs EMA50", "daily volatility", "risk-on regime", "systematic sleeve", "add to a holding",
+	"momentum score", "trend persistence", "volatility regime"}
 
 const (
 	learnPrior  = 4.0  // prior precision of every weight (sd 0.5R): shrinks to "the house model is right"
@@ -37,7 +38,9 @@ const (
 func clampf(x, lo, hi float64) float64 { return math.Max(lo, math.Min(hi, x)) }
 
 // learnX is a buy's feature vector, from what was known when it was decided.
-func learnX(ev, confirm, rr, z, dailyVol float64, regime, origin string, add bool) []float64 {
+// The quant desk's measures (nil for buys decided before it existed) add
+// momentum, trend persistence (24h variance ratio) and the volatility regime.
+func learnX(ev, confirm, rr, z, dailyVol float64, regime, origin string, add bool, q *model.QuantMetrics) []float64 {
 	reg := 0.0
 	switch regime {
 	case "risk_on":
@@ -51,8 +54,15 @@ func learnX(ev, confirm, rr, z, dailyVol float64, regime, origin string, add boo
 		}
 		return 0
 	}
+	var mom, persist, volReg float64
+	if q != nil && q.HoursUsed > 0 {
+		mom, persist = q.MomScore, clampf((q.VR24-1)*2, -1, 1)
+		if q.VolRegime > 0 {
+			volReg = clampf(q.VolRegime-1, -1, 2)
+		}
+	}
 	return []float64{1, clampf(ev, -3, 3), clampf(2*(confirm-0.5), -1, 1), clampf(rr-2, -2, 2), clampf(z/2, -2, 2),
-		clampf((dailyVol-4)/3, -2, 2), reg, b(origin == "systematic"), b(add)}
+		clampf((dailyVol-4)/3, -2, 2), reg, b(origin == "systematic"), b(add), mom, persist, volReg}
 }
 
 // episode is one closed position: everything sold under one entry proposal.
@@ -114,10 +124,11 @@ func (f *Firm) proposalX(p *model.Proposal) []float64 {
 		regime = c.Regime
 	}
 	z, vol := 0.0, 4.0
+	var q *model.QuantMetrics
 	if p.Math != nil {
-		z, vol = p.Math.ZScoreEMA50, p.Math.DailyVolPct
+		z, vol, q = p.Math.ZScoreEMA50, p.Math.DailyVolPct, p.Math.Quant
 	}
-	return learnX(houseEV(p), confirm, p.RewardRisk, z, vol, regime, p.Origin, false)
+	return learnX(houseEV(p), confirm, p.RewardRisk, z, vol, regime, p.Origin, false, q)
 }
 
 // episodes groups closed trades by entry proposal, oldest first. Positions
@@ -405,7 +416,8 @@ type loserView struct {
 	ToStopPct     float64 `json:"to_stop_pct"`
 	ToTargetPct   float64 `json:"to_target_pct"`
 	HeldFor       string  `json:"held_for"`
-	HoldEVPct     float64 `json:"remaining_trade_ev_pct"` // panel EV with the entry fee (already paid) added back
+	HoldEVPct     float64 `json:"remaining_trade_ev_pct"` // before costs, at the position's own levels and time left
+	HoursLeft     int     `json:"hours_left,omitempty"`
 	PanelEVPct    float64 `json:"panel_ev_pct_round_trip"`
 	HoldCall      string  `json:"latest_hold_call"`
 	Verdict       string  `json:"verdict"`
@@ -497,7 +509,12 @@ func (f *Firm) recoveryPlan() *recoveryPlan {
 			lv.ToTargetPct = round2((p.TargetUSDT/p.LastUSDT - 1) * 100)
 		}
 		lv.Verdict = fmt.Sprintf("hold: the stop (%+.2f%% away) and the time stop manage it", lv.ToStopPct)
-		if fc, ok := latest[p.Coin]; ok {
+		if hv := f.holdValue(p.Coin); hv != nil && hv.PTarget > 0 {
+			lv.HoldEVPct, lv.HoursLeft, lv.Verdict = hv.GrossEVPct, hv.HoursLeft, hv.Verdict
+			if fc, ok := latest[p.Coin]; ok {
+				lv.PanelEVPct, lv.HoldCall = round2(fc.Consensus.EVPct), fc.Recommend
+			}
+		} else if fc, ok := latest[p.Coin]; ok {
 			// The panel's EV charges both legs; the entry leg of a holding is
 			// already paid, and exiting now costs the exit leg.
 			fee := c.FeeRate * 100
@@ -570,8 +587,9 @@ func (r *cycleRun) decide(sz *model.SizingRef, coin, origin string, ev, rr, stop
 		confirm = fc.ConfirmScore
 	}
 	z, vol := 0.0, 4.0
+	var q *model.QuantMetrics
 	if m != nil {
-		z, vol = m.ZScoreEMA50, m.DailyVolPct
+		z, vol, q = m.ZScoreEMA50, m.DailyVolPct, m.Quant
 	}
 	held := false
 	for _, h := range r.held {
@@ -581,7 +599,7 @@ func (r *cycleRun) decide(sz *model.SizingRef, coin, origin string, ev, rr, stop
 	if stopPct > 0 {
 		expR = ev / stopPct
 	}
-	ls := L.score(learnX(ev, confirm, rr, z, vol, r.c.Regime, origin, held), expR)
+	ls := L.score(learnX(ev, confirm, rr, z, vol, r.c.Regime, origin, held, q), expR)
 	if pos := r.f.book().Positions[coin]; pos != nil && sz != nil && sz.HeldINR == 0 {
 		roomAfterHolding(sz, pos.ValueINR)
 	}

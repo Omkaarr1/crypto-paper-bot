@@ -161,6 +161,7 @@ func (r *cycleRun) forecastBrief(coins []string) []map[string]any {
 			"break_even_p_target_three_outcome": round3(breakEven3(m.TargetPct, m.StopPct, b.TimeoutRet, b.PStop/math.Max(1e-9, b.PStop+b.PTimeout), b.PTimeout/math.Max(1e-9, b.PStop+b.PTimeout), sheetCost(m))),
 			"break_even_p_target_stop_only":     round3((m.StopPct + sheetCost(m)) / (m.TargetPct + m.StopPct)),
 			"round_trip_cost_pct":               sheetCost(m),
+			"quant_desk":                        quantBrief(m.Quant),
 		})
 	}
 	return out
@@ -261,8 +262,19 @@ func (r *cycleRun) consensus(st *model.StageRecord) (string, any, error) {
 				}
 			}
 			fc.ConfirmScore = round2(float64(fc.ConfirmPassed) / float64(fc.ConfirmTotal))
+			// A holding is kept or exited on its value as it stands (its own
+			// stop, target and time left, with this panel's view carried onto
+			// those levels); the template-level numbers decide only adds.
+			r.mu.Lock()
+			hv := r.holdVals[c]
+			r.mu.Unlock()
+			if fc.Held && hv != nil {
+				tiltHold(hv, fc)
+			}
 			switch {
-			case fc.Held && (fc.Consensus.EVPct < -0.25 || fc.ConfirmScore < 0.3):
+			case fc.Held && hv != nil && hv.PTarget > 0 && hv.GrossEVPct <= 0:
+				fc.Recommend = "exit"
+			case fc.Held && hv == nil && (fc.Consensus.EVPct < -0.25 || fc.ConfirmScore < 0.3):
 				fc.Recommend = "exit"
 			case fc.Held:
 				// A holding that would pass as a new buy may be added to; the
@@ -289,6 +301,9 @@ func (r *cycleRun) consensus(st *model.StageRecord) (string, any, error) {
 			} else if fc.SizeMultiple > 0 {
 				fc.Summary += fmt.Sprintf(" · an add at these levels qualifies at size multiple %.2f", fc.SizeMultiple)
 			}
+			if fc.Held && hv != nil && hv.PTarget > 0 {
+				fc.Summary += fmt.Sprintf(" · as it stands (own stop %+.2f%%, target %+.2f%%, %dh left): %+.2f%% before costs", hv.ToStopPct, hv.ToTargetPct, hv.HoursLeft, hv.GrossEVPct)
+			}
 			fcs = append(fcs, fc)
 			fmt.Fprintf(&b, "| %s | %.0f%% | %.0f%% | **%.0f%%** | %.0f%% | %.0f%% | **%+.2f%%** | %.2f |\n", c, fc.Base.PTarget*100, fc.PanelPTarget*100, fc.Consensus.PTarget*100,
 				fc.Consensus.PStop*100, fc.Consensus.PTimeout*100, fc.Consensus.EVPct, fc.Dispersion)
@@ -296,6 +311,7 @@ func (r *cycleRun) consensus(st *model.StageRecord) (string, any, error) {
 		fmt.Fprintf(&b, "\nPooling: weighted log-odds, base-rate weight %.2f; %d resolved forecasts so far.\n", cal.BaseWeight, cal.Resolved)
 		return fmt.Sprintf("%d coins forecast; base-rate weight %.2f", len(fcs), cal.BaseWeight), b.String(), nil
 	})
+	r.tiltHoldings()
 	if err != nil {
 		return "", nil, err
 	}

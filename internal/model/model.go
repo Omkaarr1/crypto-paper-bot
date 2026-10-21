@@ -192,6 +192,7 @@ type Proposal struct {
 	Sizing            *SizingRef    `json:"sizing,omitempty"`
 	Learn             *LearnScore   `json:"learning,omitempty"`    // outcome learner's score at decision time
 	Positioning       *Positioning  `json:"positioning,omitempty"` // derivatives positioning at decision time
+	Hold              *HoldValue    `json:"hold_value,omitempty"`  // SELL: the holding valued as it stands
 	Risk              *RiskImpact   `json:"risk_impact,omitempty"`
 	Checks            []Check       `json:"checks"`
 	RiskNotes         []string      `json:"risk_notes"`
@@ -417,6 +418,8 @@ type MathSheet struct {
 	SetupTargetFirst float64 `json:"setup_prob_target_first"`
 	SetupStopFirst   float64 `json:"setup_prob_stop_first"`
 	SetupEVPct       float64 `json:"setup_ev_pct"`
+	SetupIndependent int     `json:"setup_independent_samples"` // matches whose windows do not overlap
+	SetupSDPct       float64 `json:"setup_trade_sd_pct"`
 	SetupFwd24Mean   float64 `json:"setup_fwd24_mean_pct"`
 	SetupFwd24Up     float64 `json:"setup_fwd24_positive"`
 	BaseFwd24Mean    float64 `json:"baseline_fwd24_mean_pct"`
@@ -430,6 +433,40 @@ type MathSheet struct {
 
 	Mechanical       string `json:"mechanical_signal"` // favorable, marginal, unfavorable
 	MechanicalReason string `json:"mechanical_reason"`
+
+	Quant *QuantMetrics `json:"quant,omitempty"` // the quant desk's deterministic analytics
+}
+
+// QuantMetrics are the quant desk's deterministic measures of one coin,
+// computed from its hourly candles (and BTC's) every cycle.
+type QuantMetrics struct {
+	HoursUsed       int     `json:"hours_used"`
+	HourlyVolPct    float64 `json:"rs_vol_hourly_pct"` // Rogers–Satchell, last 30 days
+	DailyVolPct     float64 `json:"rs_vol_daily_pct"`
+	EWMAVolDailyPct float64 `json:"ewma_vol_daily_pct"` // forecast, half-life ≈ one day
+	VolRegime       float64 `json:"vol_regime"`         // EWMA forecast ÷ 30-day level
+	VR6             float64 `json:"variance_ratio_6h"`
+	VR6Z            float64 `json:"variance_ratio_6h_z"`
+	VR24            float64 `json:"variance_ratio_24h"`
+	VR24Z           float64 `json:"variance_ratio_24h_z"`
+	Mom1d           float64 `json:"momentum_1d_z"` // log return ÷ (σ·√h)
+	Mom3d           float64 `json:"momentum_3d_z"`
+	Mom7d           float64 `json:"momentum_7d_z"`
+	Mom14d          float64 `json:"momentum_14d_z"`
+	MomScore        float64 `json:"momentum_score"` // −1 … 1 across the four horizons
+	Amihud          float64 `json:"amihud_pct_per_musd"`
+	Liquidity       string  `json:"liquidity_tier"`
+	Max30dPct       float64 `json:"max_daily_return_30d_pct"`
+	BetaBTC         float64 `json:"beta_btc_7d"`
+	DownBetaBTC     float64 `json:"downside_beta_btc_7d"`
+	CorrBTC         float64 `json:"corr_btc_7d"`
+	Skew            float64 `json:"skew_7d"`
+	ExKurt          float64 `json:"excess_kurtosis_7d"`
+	StopSigma       float64 `json:"stop_in_daily_sigmas"`
+	NoiseStopProb   float64 `json:"noise_touches_stop_within_a_day_prob"` // driftless: context only (house rule 1)
+	EdgeT           float64 `json:"edge_t_stat"`
+	ProbEdge        float64 `json:"prob_edge_positive"`
+	EstimatorSpread float64 `json:"ev_estimator_spread_pp"`
 }
 
 // Summary returns the call without its (large) prompt and response bodies.
@@ -495,6 +532,29 @@ type Positioning struct {
 	TakerBuySell24h  float64   `json:"taker_buy_sell_24h"`
 	Flags            []string  `json:"flags"`
 	At               time.Time `json:"at"`
+}
+
+// HoldValue is a holding valued as it stands: the remaining trade from the
+// current price to the position's own stop and target over the hours left to
+// its time stop, with the forecast panel's view carried onto those levels.
+type HoldValue struct {
+	Coin           string    `json:"coin"`
+	PriceUSDT      float64   `json:"price_usdt"`
+	StopUSDT       float64   `json:"stop_usdt"`
+	TargetUSDT     float64   `json:"target_usdt"`
+	ToStopPct      float64   `json:"to_stop_pct"`
+	ToTargetPct    float64   `json:"to_target_pct"`
+	HoursLeft      int       `json:"hours_left"`
+	PTarget        float64   `json:"p_target"`
+	PStop          float64   `json:"p_stop"`
+	PTimeExit      float64   `json:"p_time_exit"`
+	TimeExitRetPct float64   `json:"time_exit_return_pct"`
+	GrossEVPct     float64   `json:"expected_return_before_costs_pct"`
+	ExitCostPct    float64   `json:"exit_cost_pct"`
+	NetEVPct       float64   `json:"expected_return_after_exit_cost_pct"`
+	PanelTilt      bool      `json:"includes_panel_view"`
+	Verdict        string    `json:"verdict"`
+	At             time.Time `json:"at"`
 }
 
 // LearnScore is the outcome learner's view of one buy: how much better or

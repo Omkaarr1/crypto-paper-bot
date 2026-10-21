@@ -209,6 +209,9 @@ func (f *Firm) riskEngine(p *model.Proposal, snap *market.Snapshot, l *Ledger, p
 	if existing > 0 {
 		riskDetail += fmt.Sprintf(" for the whole position: the ₹%.0f already held takes the add's stop", existing)
 	}
+	// Risk is what can still be lost: measured from today's marks, because a
+	// holding's unrealised profit or loss is already in equity.
+	riskDetail += "; measured from the current price, not the cost basis (unrealised P&L is already in equity)"
 	adjust("risk per trade", budget/(stopPct/100)-existing, riskDetail)
 	adjust("position cap", eq*c.MaxPositionPct/100-existing, fmt.Sprintf("position ≤ %.0f%% of equity (₹%.0f, already ₹%.0f)", c.MaxPositionPct, eq*c.MaxPositionPct/100, existing))
 	adjust("gross exposure", eq*c.MaxExposurePct/100-l.invested()-pendingBuys, fmt.Sprintf("exposure ≤ %.0f%% of equity", c.MaxExposurePct))
