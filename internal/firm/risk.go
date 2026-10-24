@@ -326,7 +326,8 @@ func (f *Firm) limitsView(l *Ledger) map[string]any {
 		"open_positions":         l.openPositions(),
 		"desk_positions":         len(l.Desk),
 		"min_reward_risk":        f.cfg.MinRewardRisk,
-		"stop_distance_pct":      fmt.Sprintf("%.1f–%.1f", f.cfg.MinStopPct, f.cfg.MaxStopPct),
+		"committee_stop_distance_pct": fmt.Sprintf("%.1f–%.1f (committee proposals only; the rules book's trailing stops sit %.0f daily ranges away by design, and their size holds the loss at the stop to %.1f%% of equity)",
+			f.cfg.MinStopPct, f.cfg.MaxStopPct, f.cfg.TrendATRMult, f.cfg.TrendRiskPct),
 		"max_drawdown_pct":       f.cfg.MaxDrawdownPct,
 		"current_drawdown_pct":   round2(l.drawdownPct()),
 		"daily_loss_limit_pct":   f.cfg.DailyLossLimitPct,
@@ -349,6 +350,7 @@ func (f *Firm) deskMandate() any {
 		return "off"
 	}
 	return map[string]any{"approval": "pre-approved rules (one council): the approval chain does not review rules trades; the Event Risk Officer checks each for hard news",
+		"stops":  fmt.Sprintf("trailing (chandelier) %.0f daily ranges from the best close, often 15-40%% away; the committee's %.1f-%.1f%% stop range does not apply: each trade's size holds the loss at its initial stop to %.1f%% of equity", c.TrendATRMult, c.MinStopPct, c.MaxStopPct, c.TrendRiskPct),
 		"shorts": c.TrendShorts, "risk_per_trade_pct": c.TrendRiskPct, "max_positions": c.TrendMaxPositions,
 		"max_weight_pct": c.TrendMaxWeightPct, "btc_regime_sleeve": c.BTCRegime, "btc_regime_alloc_pct": c.BTCRegimeAllocPct}
 }

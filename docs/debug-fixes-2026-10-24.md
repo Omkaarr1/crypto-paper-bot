@@ -30,5 +30,6 @@ The real gaps below were fixed in one batch and deployed on 2026-10-25 00:40 IST
 | 16 | "$5M below the $5M minimum"; the staff scorecard mixed counts | Two decimals; system agents' runs are labelled "since the last restart" |
 | 17 | Tests could reach the production database | Postgres tests skip on the production URL; a schema-only Neon branch `test` is the test database |
 | 18 | `pg_stat_statements` held Neon's provisioning statement with a password | Statistics reset |
+| 19 | (seen after the deploy, cycles 91–92) The board and the auditor called the rules book's wide stops a breach of the "0.5–15% stop" limit, which applies only to committee proposals | The limit is labelled committee-only; the mandate and the charter state the rules book's trailing stops (4 daily ranges, sized so the loss at the stop is 1% of equity) |
 
 After the deploy, the production database role's password was rotated, because a session had printed it.

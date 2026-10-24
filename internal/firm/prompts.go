@@ -275,7 +275,7 @@ func (f *Firm) deskCharter() string {
 	} else {
 		b.WriteString(" (longs while BTC is risk-on)")
 	}
-	fmt.Fprintf(&b, ", risking %.1f%% of equity per trade, at most %d positions of at most %.0f%% of equity each, with trailing stops and no profit targets", c.TrendRiskPct, c.TrendMaxPositions, c.TrendMaxWeightPct)
+	fmt.Fprintf(&b, ", risking %.1f%% of equity per trade, at most %d positions of at most %.0f%% of equity each, with trailing stops %.0f daily ranges from the best close (often 15-40%% away: wide stops with small sizes, so the committee's %.1f-%.1f%% stop range does not apply to it) and no profit targets", c.TrendRiskPct, c.TrendMaxPositions, c.TrendMaxWeightPct, c.TrendATRMult, c.MinStopPct, c.MaxStopPct)
 	if c.BTCRegime {
 		fmt.Fprintf(&b, "; and a BTC regime sleeve (%.0f%% of equity) that holds BTC long, short or cash by the daily trend", c.BTCRegimeAllocPct)
 	}
