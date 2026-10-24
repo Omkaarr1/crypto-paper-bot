@@ -53,6 +53,7 @@ type deskState struct {
 	Signals    []deskSignal    `json:"signals"`
 	Actions    []string        `json:"actions"`
 	Skipped    []string        `json:"skipped,omitempty"`
+	BTC        *btcRegimeView  `json:"btc_regime,omitempty"`
 }
 
 func (f *Firm) trendParams() strategy.Params {
@@ -307,6 +308,9 @@ func (r *cycleRun) runTrendDesk() *deskState {
 		st.Regime, st.RegimeText = "unknown", "history unavailable: "+err.Error()
 		return st
 	}
+	if f.cfg.BTCRegime {
+		st.BTC = r.runBTCRegime(st)
+	}
 	btc := ser["BTC"]
 	bt := btc.Last()
 	st.Regime, st.RegimeText = regimeOf(btc, bt), regimeLine(btc, bt)
@@ -320,6 +324,9 @@ func (r *cycleRun) runTrendDesk() *deskState {
 	// 1. Manage open positions: ratchet trailing stops, exit broken trends.
 	l := f.book()
 	for coin, pos := range l.Desk {
+		if pos.Strategy == "btc_regime" {
+			continue // managed by the BTC regime sleeve
+		}
 		se, cs := ser[coin], closed[coin]
 		if se == nil || len(cs) == 0 {
 			st.Skipped = append(st.Skipped, coin+": no fresh history, stop left at "+fmt.Sprintf("%.6g", pos.StopUSDT))
@@ -407,7 +414,7 @@ func (r *cycleRun) runTrendDesk() *deskState {
 			sig.Side, sig.Score, sig.Why = "short", round2(-ssc), swhy
 		}
 		st.Signals = append(st.Signals, sig)
-		if side == "" || sig.Side != side || l.held(coin) {
+		if side == "" || sig.Side != side || l.held(coin) || (coin == "BTC" && f.cfg.BTCRegime) {
 			continue
 		}
 		sc := lsc
@@ -446,7 +453,6 @@ func (r *cycleRun) runTrendDesk() *deskState {
 
 // deskEntry sizes, limit-checks, records and executes one new desk position.
 func (r *cycleRun) deskEntry(st *deskState, l *Ledger, se *strategy.Series, coin, side, why string, p strategy.Params) {
-	f := r.f
 	cd := r.snap.Coins[coin]
 	if cd == nil || cd.PriceUSDT <= 0 {
 		st.Skipped = append(st.Skipped, coin+": no live price")
@@ -470,17 +476,54 @@ func (r *cycleRun) deskEntry(st *deskState, l *Ledger, se *strategy.Series, coin
 		return
 	}
 	stopPct := math.Abs(px-stop) / px * 100
-	prop := &model.Proposal{CycleID: r.c.ID, CreatedAt: time.Now(), Coin: coin, Action: action, Origin: "trend", SizeINR: round2(size),
-		EntryUSDT: px, StopUSDT: stop, Horizon: "until the trailing stop or a 30d-EMA cross", Status: "proposed",
-		Checks: []model.Check{}, Approvals: []model.Approval{}, RiskNotes: []string{}}
-	prop.Rationale = fmt.Sprintf("Trend Desk %s: %s. %s. Initial chandelier stop %.6g (%.1f daily ATRs, %.2f%% away) trails the best close; no profit target. Size risks %.1f%% of equity at the stop, capped at %.0f%% of equity.",
-		side, why, st.RegimeText, stop, p.ATRMult, stopPct, p.RiskPct, p.MaxWeight*100)
+	r.deskOpen(st, l, deskOrder{Coin: coin, Action: action, Price: px, Stop: stop, Size: size, Why: why, Strategy: "trend", Origin: "trend",
+		Horizon: "until the trailing stop or a 30d-EMA cross", MaxWeight: p.MaxWeight,
+		Rationale: fmt.Sprintf("Trend Desk %s: %s. %s. Initial chandelier stop %.6g (%.1f daily ATRs, %.2f%% away) trails the best close; no profit target. Size risks %.1f%% of equity at the stop, capped at %.0f%% of equity.",
+			side, why, st.RegimeText, stop, p.ATRMult, stopPct, p.RiskPct, p.MaxWeight*100),
+		Checks: []model.Check{
+			{Agent: "trend_trader", Name: "regime", Result: "pass", Detail: st.RegimeText},
+			{Agent: "trend_trader", Name: "signal", Result: "pass", Detail: why},
+			{Agent: "trend_trader", Name: "risk per position", Result: "pass", Detail: fmt.Sprintf("₹%.0f loses %.1f%% of equity (₹%.0f) at a %.2f%% stop", size, p.RiskPct, eq*p.RiskPct/100, stopPct)},
+		}})
+}
+
+// deskOrder is a new desk position to open.
+type deskOrder struct {
+	Coin, Action      string // BUY or SHORT
+	Price, Stop, Size float64
+	MaxWeight         float64 // the sleeve's own cap as a fraction of equity (0 = the firm's cap only)
+	Strategy, Origin  string
+	Why, Rationale    string
+	Horizon           string
+	Checks            []model.Check
+}
+
+// deskOpen applies the firm's hard limits to a desk order, records it as a
+// pre-approved proposal and executes it.
+func (r *cycleRun) deskOpen(st *deskState, l *Ledger, d deskOrder) bool {
+	f := r.f
+	eq := l.Equity()
+	prop := &model.Proposal{CycleID: r.c.ID, CreatedAt: time.Now(), Coin: d.Coin, Action: d.Action, Origin: d.Origin, SizeINR: round2(d.Size),
+		EntryUSDT: d.Price, StopUSDT: d.Stop, Horizon: d.Horizon, Status: "proposed", Rationale: d.Rationale,
+		Checks: append([]model.Check{}, d.Checks...), Approvals: []model.Approval{}, RiskNotes: []string{}}
 	add := func(name, result, detail string) {
 		prop.Checks = append(prop.Checks, model.Check{Agent: "trend_trader", Name: name, Result: result, Detail: detail})
 	}
-	add("regime", "pass", st.RegimeText)
-	add("signal", "pass", why)
-	sz := size
+	reject := func(reason string) bool {
+		prop.Status, prop.StatusReason = "rejected", "Trend Desk: "+reason
+		f.store.CreateProposal(prop)
+		st.Skipped = append(st.Skipped, d.Coin+": "+reason)
+		return false
+	}
+	if dd := l.drawdownPct(); dd >= f.cfg.MaxDrawdownPct {
+		add("drawdown kill-switch", "fail", fmt.Sprintf("drawdown %.2f%% ≥ %.1f%%", dd, f.cfg.MaxDrawdownPct))
+		return reject(fmt.Sprintf("drawdown %.2f%% ≥ kill-switch %.1f%%", dd, f.cfg.MaxDrawdownPct))
+	}
+	if dp := l.dailyPnLPct(); dp <= -f.cfg.DailyLossLimitPct {
+		add("daily loss limit", "fail", fmt.Sprintf("today %.2f%%", dp))
+		return reject(fmt.Sprintf("today's P&L %.2f%% breaches −%.1f%%", dp, f.cfg.DailyLossLimitPct))
+	}
+	sz := d.Size
 	capTo := func(name string, cap float64, detail string) {
 		if sz > cap {
 			sz = math.Max(0, cap)
@@ -489,8 +532,11 @@ func (r *cycleRun) deskEntry(st *deskState, l *Ledger, se *strategy.Series, coin
 			add(name, "pass", detail)
 		}
 	}
-	capTo("risk per position", size, fmt.Sprintf("₹%.0f loses %.1f%% of equity (₹%.0f) at a %.2f%% stop", size, p.RiskPct, eq*p.RiskPct/100, stopPct))
-	capTo("position cap", eq*math.Min(p.MaxWeight, f.cfg.MaxPositionPct/100), fmt.Sprintf("position ≤ %.0f%% of equity", math.Min(p.MaxWeight*100, f.cfg.MaxPositionPct)))
+	posCap := f.cfg.MaxPositionPct / 100
+	if d.MaxWeight > 0 {
+		posCap = math.Min(posCap, d.MaxWeight)
+	}
+	capTo("position cap", eq*posCap, fmt.Sprintf("position ≤ %.0f%% of equity", posCap*100))
 	capTo("gross exposure", eq*f.cfg.MaxExposurePct/100-l.grossExposure(), fmt.Sprintf("both books ≤ %.0f%% of equity (now %.0f%%)", f.cfg.MaxExposurePct, l.grossExposure()/eq*100))
 	capTo("cash available", l.Cash*0.995, fmt.Sprintf("cash ₹%.0f (shorts post their notional as collateral)", l.Cash))
 	ri := f.riskImpact(prop, sz, r.snap, l, nil)
@@ -501,32 +547,39 @@ func (r *cycleRun) deskEntry(st *deskState, l *Ledger, se *strategy.Series, coin
 	add("portfolio VaR / stress", "pass", fmt.Sprintf("book VaR95 %.2f%% (limit %.1f%%), BTC −10%% stress %.2f%% (limit %.1f%%)", ri.BookVaRAfterPct, f.cfg.MaxPortfolioVaRPct, ri.StressBTC10Pct, f.cfg.MaxStressLossPct))
 	prop.Risk = ri
 	if sz < f.cfg.MinOrderINR {
-		prop.Status, prop.StatusReason = "rejected", fmt.Sprintf("Trend Desk: size ₹%.0f below the ₹%.0f minimum after limits", sz, f.cfg.MinOrderINR)
-		f.store.CreateProposal(prop)
-		st.Skipped = append(st.Skipped, coin+": "+prop.StatusReason)
-		return
+		return reject(fmt.Sprintf("size ₹%.0f below the ₹%.0f minimum after limits", sz, f.cfg.MinOrderINR))
 	}
-	prop.CurrentINR, prop.FinalINR, prop.RiskINR = round2(sz), round2(sz), round2(sz*stopPct/100)
+	prop.CurrentINR, prop.FinalINR = round2(sz), round2(sz)
+	if d.Stop > 0 {
+		prop.RiskINR = round2(sz * math.Abs(d.Price-d.Stop) / d.Price)
+	}
 	prop.Approvals = append(prop.Approvals, model.Approval{Step: 1, AgentID: "trend_trader", Role: "Trend Desk (pre-approved mandate)", Model: "deterministic", Decision: "approve",
 		SizeINR: round2(sz), TS: time.Now(), Comment: "Rules-based entry inside the desk's mandate; hard limits checked above"})
 	f.store.CreateProposal(prop)
-	o, _, err := f.execute(r.ctx, execRequest{Coin: coin, Side: action, SpendINR: sz, Source: "trend_desk", Style: "standard", MaxSlippageBps: f.cfg.MaxSlippageBps,
-		Note: prop.Rationale, ProposalID: prop.ID, CycleID: r.c.ID, StopUSDT: stop, DecisionUSDT: px, Book: "desk", EntryReason: why})
+	o, _, err := f.execute(r.ctx, execRequest{Coin: d.Coin, Side: d.Action, SpendINR: sz, Source: d.Origin, Style: "standard", MaxSlippageBps: f.cfg.MaxSlippageBps,
+		Note: prop.Rationale, ProposalID: prop.ID, CycleID: r.c.ID, StopUSDT: d.Stop, DecisionUSDT: d.Price, Book: "desk", EntryReason: d.Why, Strategy: d.Strategy})
+	ok := false
 	switch {
 	case err != nil:
 		prop.Status, prop.StatusReason = "failed", "execution failed: "+err.Error()
-		st.Skipped = append(st.Skipped, coin+": "+prop.StatusReason)
+		st.Skipped = append(st.Skipped, d.Coin+": "+prop.StatusReason)
 	case o.Status == "rejected":
 		prop.Status, prop.StatusReason = "rejected", "execution rejected: "+o.Reason
 		prop.OrderID = o.ID
-		st.Skipped = append(st.Skipped, coin+": "+prop.StatusReason)
+		st.Skipped = append(st.Skipped, d.Coin+": "+prop.StatusReason)
 	default:
+		ok = true
 		prop.Status, prop.OrderID = "executed", o.ID
 		f.announceFill(o, nil)
-		st.Actions = append(st.Actions, fmt.Sprintf("%s %s ₹%.0f at %.6g, stop %.6g (%.1f%%)", action, coin, o.NotionalINR, o.AvgPriceUSDT, stop, stopPct))
+		line := fmt.Sprintf("%s %s ₹%.0f at %.6g", d.Action, d.Coin, o.NotionalINR, o.AvgPriceUSDT)
+		if d.Stop > 0 {
+			line += fmt.Sprintf(", stop %.6g (%.1f%%)", d.Stop, math.Abs(d.Price-d.Stop)/d.Price*100)
+		}
+		st.Actions = append(st.Actions, line)
 	}
 	f.store.SaveProposal(prop)
 	f.bus.Publish("proposal", prop)
+	return ok
 }
 
 // trendSeries returns the latest series for a coin (nil if unknown).

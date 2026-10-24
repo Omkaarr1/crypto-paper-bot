@@ -204,6 +204,7 @@ type execRequest struct {
 	MechWinProb    float64
 	Book           string // "desk" fills the Trend Desk's book (BUY/SELL longs, SHORT/COVER shorts)
 	EntryReason    string
+	Strategy       string // desk sleeve that owns a new position: "trend" or "btc_regime"
 }
 
 // walk fills one side of the book until the budget (quote) or quantity (base)
@@ -319,7 +320,7 @@ func (f *Firm) fill(r execRequest, book market.Book, rate float64) (*model.Order
 		p := held[r.Coin]
 		if p == nil {
 			p = &model.Position{Coin: r.Coin, OpenedAt: time.Now(), ProposalID: r.ProposalID, Book: r.Book, ExtremeUSDT: mid,
-				InitStopUSDT: r.StopUSDT, EntryReason: r.EntryReason}
+				InitStopUSDT: r.StopUSDT, EntryReason: r.EntryReason, Strategy: r.Strategy}
 			held[r.Coin] = p
 		}
 		total := p.Qty + qty
@@ -439,7 +440,7 @@ func (f *Firm) fill(r execRequest, book market.Book, rate float64) (*model.Order
 		p := held[r.Coin]
 		if p == nil {
 			p = &model.Position{Coin: r.Coin, OpenedAt: time.Now(), ProposalID: r.ProposalID, Book: "desk", Side: "short", ExtremeUSDT: mid,
-				InitStopUSDT: r.StopUSDT, EntryReason: r.EntryReason}
+				InitStopUSDT: r.StopUSDT, EntryReason: r.EntryReason, Strategy: r.Strategy}
 			held[r.Coin] = p
 		}
 		total := p.Qty + qty

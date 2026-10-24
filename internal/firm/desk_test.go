@@ -216,3 +216,102 @@ func TestDeskLiveRoundTrip(t *testing.T) {
 		t.Errorf("a short's trailing stop must never rise: %.6g → %.6g", pos.StopUSDT, p.StopUSDT)
 	}
 }
+
+// TestBTCRegimeLive runs the regime sleeve against the live market on a test
+// book and prints today's decision. Opt-in: DESK_LIVE=1 go test -run BTCRegimeLive -v
+func TestBTCRegimeLive(t *testing.T) {
+	if os.Getenv("DESK_LIVE") == "" {
+		t.Skip("set DESK_LIVE=1 to run against the live market")
+	}
+	f := newTestFirm(t)
+	f.mkt = market.NewClient("USDT")
+	f.cfg.BTCRegime, f.cfg.BTCRegimeAllocPct, f.cfg.MaxOpenPositions = true, 50, 20
+	ctx := context.Background()
+	snap, err := f.mkt.BuildSnapshot(ctx, []string{"BTC", "ETH"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &model.Cycle{StartedAt: time.Now(), Status: "running"}
+	f.store.CreateCycle(c)
+	r := &cycleRun{f: f, ctx: ctx, c: c, snap: snap}
+	st := &deskState{}
+	v := r.runBTCRegime(st)
+	t.Logf("day close %s | %s", v.DayClose.Format(time.RFC3339), v.Why)
+	t.Logf("holding %s | sleeve ₹%.0f | action %q | skipped %v", v.Holding, v.SleeveINR, v.Action, st.Skipped)
+	pos := f.book().Desk["BTC"]
+	switch v.Signal.Want {
+	case 0:
+		if pos != nil {
+			t.Errorf("cash regime must not hold BTC")
+		}
+	default:
+		if pos == nil || pos.Strategy != "btc_regime" || (v.Signal.Want < 0) != (pos.Side == "short") {
+			t.Fatalf("regime %d must hold a matching desk position: %+v", v.Signal.Want, pos)
+		}
+		t.Logf("opened %s ₹%.0f (%.1f%% of equity)", pos.Side, pos.Qty*pos.LastINR, pos.Qty*pos.LastINR/f.book().Equity()*100)
+		again := r.runBTCRegime(&deskState{})
+		if again.Action != "" {
+			t.Errorf("a second run on the same day must not trade: %s", again.Action)
+		}
+	}
+	if rec := f.reconcile(); rec["breaks"].(int) != 0 {
+		t.Errorf("reconciliation breaks: %v", rec["details"])
+	}
+}
+
+// TestBTCRegimeTransitionsLive forces the sleeve through short → cash → long
+// → long (no change) against the live BTC order book. Opt-in: DESK_LIVE=1.
+func TestBTCRegimeTransitionsLive(t *testing.T) {
+	if os.Getenv("DESK_LIVE") == "" {
+		t.Skip("set DESK_LIVE=1 to run against the live market")
+	}
+	f := newTestFirm(t)
+	f.mkt = market.NewClient("USDT")
+	f.cfg.BTCRegime, f.cfg.BTCRegimeAllocPct, f.cfg.MaxOpenPositions = true, 50, 20
+	ctx := context.Background()
+	snap, err := f.mkt.BuildSnapshot(ctx, []string{"BTC", "ETH"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &model.Cycle{StartedAt: time.Now(), Status: "running"}
+	f.store.CreateCycle(c)
+	r := &cycleRun{f: f, ctx: ctx, c: c, snap: snap}
+	p := strategy.RegimeDefaults()
+	step := func(want int) *btcRegimeView {
+		st := &deskState{}
+		v := &btcRegimeView{AllocPct: 50, Holding: "cash", Signal: strategy.RegimeSignal{Ready: true, Want: want, Trend: want, Frac: 0.6, Vol: 0.5}}
+		r.applyBTCRegime(st, v, p)
+		t.Logf("want %+d → holding %s | %s | skipped %v", want, v.Holding, v.Action, st.Skipped)
+		return v
+	}
+	if v := step(-1); v.Holding != "short" {
+		t.Fatalf("want short, holding %s", v.Holding)
+	}
+	pos := f.book().Desk["BTC"]
+	// 60% of a 50% sleeve = 30% of equity, cut to the firm's 25% position cap.
+	near(t, "short exposure ≈ 25% of equity", pos.Qty*pos.LastINR/f.book().Equity(), 0.25, 0.02)
+	if v := step(0); v.Holding != "cash" || f.book().Desk["BTC"] != nil {
+		t.Fatalf("cash must close the short")
+	}
+	if v := step(1); v.Holding != "long" {
+		t.Fatalf("want long, holding %s", v.Holding)
+	}
+	if v := step(1); v.Action != "" {
+		t.Errorf("an unchanged regime must not trade: %s", v.Action)
+	}
+	if v := step(-1); v.Holding != "short" || f.book().Desk["BTC"].Side != "short" {
+		t.Fatalf("a flip must sell the long and open a short")
+	}
+	if rec := f.reconcile(); rec["breaks"].(int) != 0 {
+		t.Errorf("reconciliation breaks: %v", rec["details"])
+	}
+	if chk := f.pnlCheck(); chk["breaks"].(int) != 0 {
+		t.Errorf("P&L check breaks: %v", chk["details"])
+	}
+	trades, _ := f.store.ListTrades(10)
+	for _, tr := range trades {
+		if tr.Book != "desk" || tr.ExitReason != "regime_exit" {
+			t.Errorf("regime trades must be desk trades exiting on the regime: %+v", tr)
+		}
+	}
+}

@@ -22,7 +22,7 @@ function stageOutput(s, d) {
       return html`<div class="table-wrap"><table class="t"><thead><tr><th>Coin</th><th class="num">Price</th><th class="num">24h</th><th class="num">RSI</th><th>Trend 4h</th><th class="num">Score</th><th>Signal</th></tr></thead>
         <tbody>${(o.coins || []).map((c) => html`<tr><td><b>${c.coin}</b></td><td class="num">${price(c.price_usdt)}</td><td class="num ${cls(c.change_24h)}">${pct(c.change_24h)}</td><td class="num">${c.rsi}</td><td>${c.trend_4h}</td><td class="num">${c.score}</td><td>${c.signal}</td></tr>`)}</tbody></table></div>`;
     case "trend_desk":
-      return html`<div class="small text-2">${o.regime_text}</div>
+      return html`${o.btc_regime ? html`<div class="small"><b>BTC regime:</b> ${o.btc_regime.holding} · <span class="text-2">${o.btc_regime.why}</span></div>` : ""}<div class="small text-2">${o.regime_text}</div>
         ${(o.actions || []).map((a) => html`<div class="small mt-s">${a}</div>`)}
         ${(o.skipped || []).map((a) => html`<div class="tiny muted mt-s">skipped: ${a}</div>`)}
         <div class="row wrap mt-s" style="gap:5px">${(o.signals || []).filter((x) => x.side !== "none").map((x) => html`<span class="chip" title="${x.why}">${x.coin} ${statusBadge(x.side === "long" ? "approve" : "reject", x.side)}</span>`)}</div>`;

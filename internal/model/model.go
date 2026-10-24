@@ -302,6 +302,7 @@ type Position struct {
 	InitStopUSDT float64 `json:"initial_stop_usdt,omitempty"`
 	FundingINR   float64 `json:"funding_inr,omitempty"` // funding received (+) or paid (−) while open
 	EntryReason  string  `json:"entry_reason,omitempty"`
+	Strategy     string  `json:"strategy,omitempty"` // desk sleeve: "trend" or "btc_regime"
 }
 
 // EquityPoint is one mark-to-market snapshot of the book.

@@ -23,7 +23,8 @@ function deskCard(d, equity) {
   const regime = { risk_on: ["approve", "Risk-on: longs"], risk_off: ["reject", "Risk-off: shorts"], neutral: ["hold", "Neutral: no new trades"] }[st.regime] || ["hold", st.regime || "not run yet"];
   const signals = (st.signals || []).filter((s) => s.side !== "none");
   return card("Trend Desk (rules-based, own book)", html`
-    <div class="row wrap" style="gap:10px">${statusBadge(regime[0], regime[1])}<span class="small text-2">${st.regime_text || "Runs in the next cycle."}</span></div>
+    <div class="row wrap" style="gap:10px"><span class="small bold">Alt trend sleeve</span>${statusBadge(regime[0], regime[1])}<span class="small text-2">${st.regime_text || "Runs in the next cycle."}</span></div>
+    ${st.btc_regime ? html`<div class="row wrap mt-s" style="gap:10px"><span class="small bold">BTC regime sleeve</span>${statusBadge({ long: "approve", short: "reject", cash: "hold" }[st.btc_regime.holding] || "hold", st.btc_regime.holding)}<span class="small text-2">${st.btc_regime.why}${st.btc_regime.sleeve_inr ? ` · sleeve ${inr(st.btc_regime.sleeve_inr)} (${st.btc_regime.alloc_pct}% of equity)` : ""}</span></div>` : ""}
     <div class="row wrap mt small text-2" style="gap:18px">
       <span>Closed trades <b>${stats.closed_trades || 0}</b> (${stats.wins || 0} won${stats.profit_factor ? `, profit factor ${stats.profit_factor}` : ""})</span>
       <span>Realised <b class="${cls(stats.realized_inr || 0)}">${sinr(stats.realized_inr || 0)}</b></span>
@@ -33,7 +34,7 @@ function deskCard(d, equity) {
     </div>
     ${pos.length ? html`<div class="table-wrap mt"><table class="t">
       <thead><tr><th>Coin</th><th>Side</th><th class="num">Entry (USDT)</th><th class="num">Last (USDT)</th><th class="num">Trailing stop</th><th class="num">Initial stop</th><th class="num">Exposure</th><th class="num">Unrealised</th><th class="num">Funding</th><th>Opened</th></tr></thead>
-      <tbody>${pos.map((p) => html`<tr><td><b>${p.coin}</b></td><td>${statusBadge(p.side === "short" ? "reject" : "approve", p.side === "short" ? "short" : "long")}</td>
+      <tbody>${pos.map((p) => html`<tr><td><b>${p.coin}</b></td><td>${statusBadge(p.side === "short" ? "reject" : "approve", p.side === "short" ? "short" : "long")}<div class="tiny muted">${p.strategy === "btc_regime" ? "BTC regime" : "trend"}</div></td>
         <td class="num">${price(p.avg_entry_usdt)}</td><td class="num">${price(p.last_usdt)}</td><td class="num">${price(p.stop_usdt)}</td><td class="num text-2">${price(p.initial_stop_usdt)}</td>
         <td class="num">${inr2(p.qty * p.last_inr)}<div class="tiny">${pctPlain(((p.qty * p.last_inr) / equity) * 100)}</div></td>
         <td class="num ${cls(p.unrealized_inr)}">${sinr(p.unrealized_inr)}<div class="tiny">${pct(p.unrealized_pct)}</div></td>
@@ -42,7 +43,7 @@ function deskCard(d, equity) {
       : html`<div class="small muted mt">No desk positions open.</div>`}
     ${st.actions?.length ? html`<div class="section-title">Last run (cycle #${st.cycle_id})</div>${st.actions.map((a) => html`<div class="small">${a}</div>`)}` : ""}
     ${signals.length ? html`<div class="section-title">Coins in a trend now</div><div class="row wrap" style="gap:5px">${signals.map((s) => html`<span class="chip" title="${s.why}">${s.coin} ${statusBadge(s.side === "long" ? "approve" : "reject", s.side)}</span>`)}</div>` : ""}`,
-    { sub: "long when BTC trends up, paper perpetual shorts when it trends down; trailing stops, no profit target" });
+    { sub: "BTC regime switch (long / perpetual short / cash) and alt trend following; no profit targets" });
 }
 
 function view(pf) {

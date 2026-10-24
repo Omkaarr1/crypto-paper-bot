@@ -77,6 +77,11 @@ type Config struct {
 	TrendRiskPct      float64 `json:"trend_risk_pct"`
 	TrendMaxPositions int     `json:"trend_max_positions"`
 	TrendMaxWeightPct float64 `json:"trend_max_weight_pct"`
+	// BTC regime sleeve of the Trend Desk (internal/strategy/regime.go): ADX
+	// regime switch on BTC (long / perpetual short / cash), sized by
+	// volatility targeting within BTCRegimeAllocPct of equity.
+	BTCRegime         bool    `json:"btc_regime"`
+	BTCRegimeAllocPct float64 `json:"btc_regime_alloc_pct"`
 
 	LLMRetries        int           `json:"llm_retries"`
 	LLMRetryBackoff   time.Duration `json:"-"`
@@ -168,6 +173,8 @@ func Load() Config {
 		TrendRiskPct:      num("TREND_RISK_PCT", 1),
 		TrendMaxPositions: integer("TREND_MAX_POSITIONS", 10),
 		TrendMaxWeightPct: num("TREND_MAX_WEIGHT_PCT", 20),
+		BTCRegime:         boolean("BTC_REGIME", true),
+		BTCRegimeAllocPct: num("BTC_REGIME_ALLOC_PCT", 50),
 
 		LLMRetries:        integer("LLM_RETRIES", 3),
 		LLMRetryBackoff:   dur("LLM_RETRY_BACKOFF", 2*time.Second),
