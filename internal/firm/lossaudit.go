@@ -502,7 +502,8 @@ func (f *Firm) latestAudit() *lossAuditState {
 func (r *cycleRun) lossAudit() (string, any, error) {
 	f := r.f
 	L, plan := r.learning()
-	trades, _ := f.store.ListTrades(200)
+	trades, _ := f.store.ListTrades(400)
+	trades = committeeTrades(trades)
 	var losers []string
 	for _, lv := range plan.OpenLosers {
 		if lv.UnrealizedPct <= -0.5 {

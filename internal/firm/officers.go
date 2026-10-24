@@ -533,7 +533,7 @@ func (r *cycleRun) allocate(coins []string, sizing map[string]*model.SizingRef) 
 	}
 	plan := &allocPlan{CycleID: r.c.ID, At: time.Now(), StressLimitPct: c.MaxStressLossPct, VaRLimitPct: c.MaxPortfolioVaRPct, CashINR: round2(l.Cash)}
 	if eq > 0 {
-		plan.ExposurePct = round2(l.invested() / eq * 100)
+		plan.ExposurePct = round2(l.grossExposure() / eq * 100)
 	}
 	probe := func(coin string, size float64, pending map[string]float64) *model.RiskImpact {
 		p := &model.Proposal{Coin: coin, Action: "BUY"}
@@ -607,7 +607,7 @@ func (r *cycleRun) allocate(coins []string, sizing map[string]*model.SizingRef) 
 	sort.SliceStable(plan.Lines, func(i, j int) bool { return plan.Lines[i].Efficiency > plan.Lines[j].Efficiency })
 
 	pending := map[string]float64{}
-	slots := c.MaxOpenPositions - len(l.Positions)
+	slots := c.MaxOpenPositions - l.openPositions()
 	spent := 0.0
 	for i := range plan.Lines {
 		ln := &plan.Lines[i]
@@ -624,7 +624,7 @@ func (r *cycleRun) allocate(coins []string, sizing map[string]*model.SizingRef) 
 			existing = pos.ValueINR
 		}
 		capTo(eq*c.MaxPositionPct/100-existing, "position cap")
-		capTo(eq*c.MaxExposurePct/100-l.invested()-spent, "gross exposure")
+		capTo(eq*c.MaxExposurePct/100-l.grossExposure()-spent, "gross exposure")
 		capTo((l.Cash-spent)*0.995, "cash")
 		if ln.Kind == "new" && slots <= 0 {
 			size, bind = 0, "position slots"

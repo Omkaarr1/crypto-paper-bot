@@ -55,12 +55,12 @@ type Metrics struct {
 func (f *Firm) Metrics() Metrics {
 	l := f.book()
 	eq := l.Equity()
-	m := Metrics{StartingCapital: l.StartingCapital, Equity: round2(eq), Cash: round2(l.Cash), Invested: round2(l.invested()),
+	m := Metrics{StartingCapital: l.StartingCapital, Equity: round2(eq), Cash: round2(l.Cash), Invested: round2(l.invested() + l.deskValue()),
 		TotalPnL: round2(eq - l.StartingCapital), TotalReturnPct: round2((eq - l.StartingCapital) / l.StartingCapital * 100),
 		Realized: round2(l.RealizedINR), Unrealized: round2(l.unrealized()), Fees: round2(l.FeesINR),
-		CurrentDrawdownPct: round2(l.drawdownPct()), OpenPositions: len(l.Positions), DayPnLPct: round2(l.dailyPnLPct())}
+		CurrentDrawdownPct: round2(l.drawdownPct()), OpenPositions: l.openPositions(), DayPnLPct: round2(l.dailyPnLPct())}
 	if eq > 0 {
-		m.ExposurePct = round2(l.invested() / eq * 100)
+		m.ExposurePct = round2(l.grossExposure() / eq * 100)
 	}
 	trades, _ := f.store.ListTrades(10000)
 	var gw, gl, sw, sl float64
@@ -210,6 +210,7 @@ func (f *Firm) PortfolioView() map[string]any {
 	return map[string]any{
 		"metrics":   f.Metrics(),
 		"positions": l.sortedPositions(),
+		"desk":      f.DeskView(),
 		"limits":    f.limitsView(l),
 		"usdt_inr":  l.USDTINR,
 		"marked_at": l.MarkedAt,

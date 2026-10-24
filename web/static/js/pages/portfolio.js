@@ -1,4 +1,4 @@
-import { html, api, kpi, card, inr, inr2, sinr, pct, pctPlain, cls, price, ago, empty, debounce, qty } from "../ui.js";
+import { html, api, kpi, card, inr, inr2, sinr, pct, pctPlain, cls, price, ago, empty, debounce, qty, statusBadge } from "../ui.js";
 import { donut } from "../charts.js";
 
 const PALETTE = ["#4f46e5", "#0ea5e9", "#10b981", "#f59e0b", "#ec4899", "#8b5cf6", "#14b8a6", "#f97316", "#64748b"];
@@ -17,9 +17,39 @@ function rangeBar(p) {
     <div class="row tiny muted mt-s" style="justify-content:space-between"><span>${price(p.stop_usdt)}</span><span>${price(p.target_usdt)}</span></div></div>`;
 }
 
+function deskCard(d, equity) {
+  if (!d) return "";
+  const st = d.state || {}, pos = d.positions || [], stats = d.stats || {};
+  const regime = { risk_on: ["approve", "Risk-on: longs"], risk_off: ["reject", "Risk-off: shorts"], neutral: ["hold", "Neutral: no new trades"] }[st.regime] || ["hold", st.regime || "not run yet"];
+  const signals = (st.signals || []).filter((s) => s.side !== "none");
+  return card("Trend Desk (rules-based, own book)", html`
+    <div class="row wrap" style="gap:10px"><span class="small bold">Alt trend sleeve</span>${statusBadge(regime[0], regime[1])}<span class="small text-2">${st.regime_text || "Runs in the next cycle."}</span></div>
+    ${st.btc_regime ? html`<div class="row wrap mt-s" style="gap:10px"><span class="small bold">BTC regime sleeve</span>${statusBadge({ long: "approve", short: "reject", cash: "hold" }[st.btc_regime.holding] || "hold", st.btc_regime.holding)}<span class="small text-2">${st.btc_regime.why}${st.btc_regime.sleeve_inr ? ` · sleeve ${inr(st.btc_regime.sleeve_inr)} (${st.btc_regime.alloc_pct}% of equity)` : ""}</span></div>` : ""}
+    <div class="row wrap mt small text-2" style="gap:18px">
+      <span>Closed trades <b>${stats.closed_trades || 0}</b> (${stats.wins || 0} won${stats.profit_factor ? `, profit factor ${stats.profit_factor}` : ""})</span>
+      <span>Realised <b class="${cls(stats.realized_inr || 0)}">${sinr(stats.realized_inr || 0)}</b></span>
+      <span>Funding <b class="${cls(d.funding_inr || 0)}">${sinr(d.funding_inr || 0)}</b></span>
+      <span>Gross exposure <b>${inr(d.gross_exposure_inr || 0)}</b></span>
+      ${st.params ? html`<span>Stop ${st.params.ATRMult} ATR · risk ${st.params.RiskPct}% · max ${st.params.MaxPos} positions${st.shorts_enabled ? " · shorts on" : " · shorts off"}</span>` : ""}
+    </div>
+    ${pos.length ? html`<div class="table-wrap mt"><table class="t">
+      <thead><tr><th>Coin</th><th>Side</th><th class="num">Entry (USDT)</th><th class="num">Last (USDT)</th><th class="num">Trailing stop</th><th class="num">Initial stop</th><th class="num">Exposure</th><th class="num">Unrealised</th><th class="num">Funding</th><th>Opened</th></tr></thead>
+      <tbody>${pos.map((p) => html`<tr><td><b>${p.coin}</b></td><td>${statusBadge(p.side === "short" ? "reject" : "approve", p.side === "short" ? "short" : "long")}<div class="tiny muted">${p.strategy === "btc_regime" ? "BTC regime" : "trend"}</div></td>
+        <td class="num">${price(p.avg_entry_usdt)}</td><td class="num">${price(p.last_usdt)}</td><td class="num">${price(p.stop_usdt)}</td><td class="num text-2">${price(p.initial_stop_usdt)}</td>
+        <td class="num">${inr2(p.qty * p.last_inr)}<div class="tiny">${pctPlain(((p.qty * p.last_inr) / equity) * 100)}</div></td>
+        <td class="num ${cls(p.unrealized_inr)}">${sinr(p.unrealized_inr)}<div class="tiny">${pct(p.unrealized_pct)}</div></td>
+        <td class="num ${cls(p.funding_inr || 0)}">${p.side === "short" ? sinr(p.funding_inr || 0) : "—"}</td>
+        <td class="small text-2">${ago(p.opened_at)}<div class="tiny" title="${p.entry_reason || ""}">proposal #${p.proposal_id}</div></td></tr>`)}</tbody></table></div>`
+      : html`<div class="small muted mt">No desk positions open.</div>`}
+    ${st.actions?.length ? html`<div class="section-title">Last run (cycle #${st.cycle_id})</div>${st.actions.map((a) => html`<div class="small">${a}</div>`)}` : ""}
+    ${signals.length ? html`<div class="section-title">Coins in a trend now</div><div class="row wrap" style="gap:5px">${signals.map((s) => html`<span class="chip" title="${s.why}">${s.coin} ${statusBadge(s.side === "long" ? "approve" : "reject", s.side)}</span>`)}</div>` : ""}`,
+    { sub: "BTC regime switch (long / perpetual short / cash) and alt trend following; no profit targets" });
+}
+
 function view(pf) {
   const m = pf.metrics, l = pf.limits, pos = pf.positions || [];
   const segs = pos.map((p, i) => ({ label: `${p.coin} ${inr(p.value_inr)}`, value: p.value_inr, color: PALETTE[i % PALETTE.length] }));
+  (pf.desk?.positions || []).forEach((p, i) => segs.push({ label: `${p.coin} ${p.side === "short" ? "short" : "long"} (desk) ${inr(p.value_inr)}`, value: Math.max(0, p.value_inr), color: PALETTE[(pos.length + i) % PALETTE.length] }));
   segs.push({ label: `Cash ${inr(m.cash)}`, value: m.cash, color: "#e2e8f0" });
   return html`
   <div class="kpis anim">
@@ -60,8 +90,9 @@ function view(pf) {
       <dt>Actual target-hit rate</dt><dd class="num">${m.calibration_trades ? m.actual_target_hit_pct + "%" : "—"}</dd>
       <dt>Brier score (PM / maths)</dt><dd class="num">${m.calibration_trades ? `${m.brier_pm} / ${m.brier_mechanical}` : "—"}</dd></dl>`)}
   </div>
+  <div class="mt anim">${deskCard(pf.desk, m.equity)}</div>
   <div class="mt anim">
-    ${card("Open positions", pos.length ? html`<div class="table-wrap"><table class="t">
+    ${card("Open positions (committee book)", pos.length ? html`<div class="table-wrap"><table class="t">
       <thead><tr><th>Coin</th><th class="num">Quantity</th><th class="num">Avg entry (USDT)</th><th class="num">Last (USDT)</th><th class="num">Cost basis</th><th class="num">Value</th><th class="num">Unrealised</th><th class="num">Weight</th><th>Stop ← price → target</th><th>Time stop</th><th>Opened</th></tr></thead>
       <tbody>${pos.map((p) => html`<tr><td><b>${p.coin}</b></td><td class="num">${qty(p.qty)}</td><td class="num">${price(p.avg_entry_usdt)}</td><td class="num">${price(p.last_usdt)}</td>
         <td class="num">${inr2(p.cost_basis_inr)}</td><td class="num">${inr2(p.value_inr)}</td><td class="num ${cls(p.unrealized_inr)}">${sinr(p.unrealized_inr)}<div class="tiny">${pct(p.unrealized_pct)}</div></td>

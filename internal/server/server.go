@@ -39,7 +39,7 @@ func (s *Server) Handler() http.Handler {
 		}
 		return nil, notFound
 	}))
-	mux.HandleFunc("GET /api/cycles", s.json(func(r *http.Request) (any, error) { return s.st.ListCycles(qi(r, "limit")) }))
+	mux.HandleFunc("GET /api/cycles", s.json(func(r *http.Request) (any, error) { return s.st.ListCycleSummaries(qi(r, "limit")) }))
 	mux.HandleFunc("GET /api/cycles/{id}", s.json(s.cycleDetail))
 	mux.HandleFunc("GET /api/forecasts", s.json(func(r *http.Request) (any, error) { return s.st.ListForecasts(qi64(r, "cycle"), qi(r, "limit")) }))
 	mux.HandleFunc("GET /api/forecasts/{id}", s.json(s.forecastDetail))
@@ -51,6 +51,7 @@ func (s *Server) Handler() http.Handler {
 	}))
 	mux.HandleFunc("GET /api/lifecycle/{id}", s.json(func(r *http.Request) (any, error) { return s.f.Lifecycle(pathID(r)) }))
 	mux.HandleFunc("GET /api/portfolio", s.json(func(r *http.Request) (any, error) { return s.f.PortfolioView(), nil }))
+	mux.HandleFunc("GET /api/desk", s.json(func(r *http.Request) (any, error) { return s.f.DeskView(), nil }))
 	mux.HandleFunc("GET /api/orders", s.json(func(r *http.Request) (any, error) { return s.st.ListOrders(qi64(r, "cycle"), qi(r, "limit")) }))
 	mux.HandleFunc("GET /api/trades", s.json(func(r *http.Request) (any, error) { return s.st.ListTrades(qi(r, "limit")) }))
 	mux.HandleFunc("GET /api/equity", s.json(s.equity))

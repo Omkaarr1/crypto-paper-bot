@@ -175,7 +175,8 @@ export function statusBadge(s, label) {
   return html`<span class="badge ${statusKind[s] ?? ""}">${label || titleCase(s)}</span>`;
 }
 export function sideBadge(side) {
-  return html`<span class="badge ${side === "BUY" ? "success" : "danger"}">${side === "BUY" ? icon("arrowUp", 'style="width:11px;height:11px"') : icon("arrowDown", 'style="width:11px;height:11px"')} ${side}</span>`;
+  const up = side === "BUY" || side === "COVER";
+  return html`<span class="badge ${up ? "success" : "danger"}">${up ? icon("arrowUp", 'style="width:11px;height:11px"') : icon("arrowDown", 'style="width:11px;height:11px"')} ${side}</span>`;
 }
 
 // ---------- components ----------

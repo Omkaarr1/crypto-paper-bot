@@ -354,6 +354,14 @@ func (f *Firm) riskImpact(p *model.Proposal, size float64, snap *market.Snapshot
 	for c, pos := range l.Positions {
 		before[c] = pos.ValueINR
 	}
+	// The Trend Desk's book at market, shorts as negative exposure (they hedge).
+	for c, pos := range l.Desk {
+		v := pos.Qty * pos.LastINR
+		if pos.Side == "short" {
+			v = -v
+		}
+		before[c] += v
+	}
 	for c, v := range pending {
 		before[c] += v
 	}
@@ -361,9 +369,12 @@ func (f *Firm) riskImpact(p *model.Proposal, size float64, snap *market.Snapshot
 	for c, v := range before {
 		after[c] = v
 	}
-	if p.Action == "BUY" {
+	switch p.Action {
+	case "BUY":
 		after[p.Coin] += size
-	} else {
+	case "SHORT":
+		after[p.Coin] -= size
+	default:
 		after[p.Coin] -= before[p.Coin] * p.SellFraction
 	}
 
@@ -386,8 +397,8 @@ func (f *Firm) riskImpact(p *model.Proposal, size float64, snap *market.Snapshot
 	}
 	ri.Observations = n
 	fees := size * 2 * f.cfg.FeeRate
-	if p.Action == "BUY" && p.EntryUSDT > 0 {
-		stopPct := (p.EntryUSDT - p.StopUSDT) / p.EntryUSDT
+	if (p.Action == "BUY" || p.Action == "SHORT") && p.EntryUSDT > 0 {
+		stopPct := math.Abs(p.EntryUSDT-p.StopUSDT) / p.EntryUSDT
 		ri.LossAtStopINR = round2(size*stopPct + fees)
 		ri.GapLossINR = round2(size*stopPct*1.5 + fees)
 		if eq > 0 {
@@ -396,9 +407,13 @@ func (f *Firm) riskImpact(p *model.Proposal, size float64, snap *market.Snapshot
 	}
 	if n > 0 {
 		if r := rets[p.Coin]; len(r) >= n {
+			signed := size
+			if p.Action == "SHORT" {
+				signed = -size
+			}
 			pos := make([]float64, n)
 			for t, v := range r[len(r)-n:] {
-				pos[t] = size * v
+				pos[t] = signed * v
 			}
 			ri.PositionVaR95INR, ri.PositionES95INR = varES(pos)
 			ri.PositionVaR95INR, ri.PositionES95INR = round2(ri.PositionVaR95INR), round2(ri.PositionES95INR)
@@ -432,10 +447,14 @@ func (f *Firm) riskImpact(p *model.Proposal, size float64, snap *market.Snapshot
 	var stress, gross float64
 	for c, v := range after {
 		stress += v * betas[c] * -0.10
-		gross += v
+		gross += math.Abs(v)
 	}
 	ri.StressBTC10INR = round2(stress)
-	ri.StressCrash20INR = round2(-0.20 * gross)
+	net := 0.0
+	for _, v := range after {
+		net += v
+	}
+	ri.StressCrash20INR = round2(-0.20 * net)
 	if eq > 0 {
 		ri.StressBTC10Pct = round2(-stress / eq * 100)
 		ri.WeightAfterPct = round2(after[p.Coin] / eq * 100)

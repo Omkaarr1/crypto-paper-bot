@@ -120,6 +120,16 @@ func (f *Firm) riskEngine(p *model.Proposal, snap *market.Snapshot, l *Ledger, p
 		return fail("daily loss limit", fmt.Sprintf("today's P&L %.2f%% breaches −%.1f%%", d, c.DailyLossLimitPct))
 	}
 	add("daily loss limit", "pass", fmt.Sprintf("today's P&L %.2f%%", l.dailyPnLPct()))
+	if l.Desk[p.Coin] != nil {
+		return fail("trend desk book", p.Coin+" is held by the Trend Desk; the committee does not trade the desk's coins")
+	}
+	if c.TrendFilter {
+		if ok, detail := f.trendGate(p.Coin); !ok {
+			return fail("trend filter", detail)
+		} else {
+			add("trend filter", "pass", detail)
+		}
+	}
 
 	if !(p.StopUSDT > 0 && p.StopUSDT < p.EntryUSDT && p.TargetUSDT > p.EntryUSDT) {
 		return fail("stop/target geometry", fmt.Sprintf("need stop < entry < target (stop %.6g, entry %.6g, target %.6g)", p.StopUSDT, p.EntryUSDT, p.TargetUSDT))
@@ -173,7 +183,7 @@ func (f *Firm) riskEngine(p *model.Proposal, snap *market.Snapshot, l *Ledger, p
 	}
 
 	_, held := l.Positions[p.Coin]
-	if open := len(l.Positions) + pendingPositions - freed; !held && open >= c.MaxOpenPositions {
+	if open := l.openPositions() + pendingPositions - freed; !held && open >= c.MaxOpenPositions {
 		detail := fmt.Sprintf("%d open positions (max %d)", open, c.MaxOpenPositions)
 		if freed > 0 {
 			detail += fmt.Sprintf(", counting %d full exit(s) cleared this cycle", freed)
@@ -214,7 +224,7 @@ func (f *Firm) riskEngine(p *model.Proposal, snap *market.Snapshot, l *Ledger, p
 	riskDetail += "; measured from the current price, not the cost basis (unrealised P&L is already in equity)"
 	adjust("risk per trade", budget/(stopPct/100)-existing, riskDetail)
 	adjust("position cap", eq*c.MaxPositionPct/100-existing, fmt.Sprintf("position ≤ %.0f%% of equity (₹%.0f, already ₹%.0f)", c.MaxPositionPct, eq*c.MaxPositionPct/100, existing))
-	adjust("gross exposure", eq*c.MaxExposurePct/100-l.invested()-pendingBuys, fmt.Sprintf("exposure ≤ %.0f%% of equity", c.MaxExposurePct))
+	adjust("gross exposure", eq*c.MaxExposurePct/100-l.grossExposure()-pendingBuys, fmt.Sprintf("exposure ≤ %.0f%% of equity (both books, the Trend Desk's ₹%.0f included)", c.MaxExposurePct, l.deskGross()))
 	adjust("cash available", (l.Cash-pendingBuys)*0.995, fmt.Sprintf("cash ₹%.0f, earmarked ₹%.0f", l.Cash, pendingBuys))
 	if size < c.MinOrderINR {
 		return fail("minimum order", fmt.Sprintf("size ₹%.0f below the minimum ₹%.0f", size, c.MinOrderINR))
@@ -305,7 +315,7 @@ func (f *Firm) limitsView(l *Ledger) map[string]any {
 	eq := l.Equity()
 	exp := 0.0
 	if eq > 0 {
-		exp = l.invested() / eq * 100
+		exp = l.grossExposure() / eq * 100
 	}
 	return map[string]any{
 		"max_risk_per_trade_pct": f.cfg.MaxRiskPerTradePct,
@@ -313,7 +323,8 @@ func (f *Firm) limitsView(l *Ledger) map[string]any {
 		"max_exposure_pct":       f.cfg.MaxExposurePct,
 		"current_exposure_pct":   round2(exp),
 		"max_open_positions":     f.cfg.MaxOpenPositions,
-		"open_positions":         len(l.Positions),
+		"open_positions":         l.openPositions(),
+		"desk_positions":         len(l.Desk),
 		"min_reward_risk":        f.cfg.MinRewardRisk,
 		"stop_distance_pct":      fmt.Sprintf("%.1f–%.1f", f.cfg.MinStopPct, f.cfg.MaxStopPct),
 		"max_drawdown_pct":       f.cfg.MaxDrawdownPct,
@@ -377,15 +388,21 @@ func (f *Firm) pnlCheck() map[string]any {
 	sum, attrGap := 0.0, 0.0
 	for _, t := range trades {
 		sum += t.PnLINR
-		attrGap += math.Abs(t.MarketPnLINR - t.ExecCostINR - t.FeesINR - t.PnLINR)
+		attrGap += math.Abs(t.MarketPnLINR - t.ExecCostINR - t.FeesINR + t.FundingINR - t.PnLINR)
+	}
+	// Funding on open shorts is realised when paid but joins a trade only
+	// when the short is covered.
+	openFunding := 0.0
+	for _, p := range l.Desk {
+		openFunding += p.FundingINR
 	}
 	identity := l.Equity() - l.StartingCapital - l.RealizedINR - l.unrealized()
 	var breaks []string
 	if math.Abs(identity) > 0.05 {
 		breaks = append(breaks, fmt.Sprintf("equity − capital − realised − unrealised = ₹%.4f", identity))
 	}
-	if math.Abs(sum-l.RealizedINR) > 0.05 {
-		breaks = append(breaks, fmt.Sprintf("closed trades sum ₹%.2f vs book realised ₹%.2f", sum, l.RealizedINR))
+	if math.Abs(sum+openFunding-l.RealizedINR) > 0.05 {
+		breaks = append(breaks, fmt.Sprintf("closed trades sum ₹%.2f + funding on open shorts ₹%.2f vs book realised ₹%.2f", sum, openFunding, l.RealizedINR))
 	}
 	if attrGap > 0.05 {
 		breaks = append(breaks, fmt.Sprintf("P&L attribution off by ₹%.4f", attrGap))
@@ -393,7 +410,7 @@ func (f *Firm) pnlCheck() map[string]any {
 	return map[string]any{
 		"equity_inr": round2(l.Equity()), "starting_capital_inr": l.StartingCapital, "realized_inr": round2(l.RealizedINR),
 		"unrealized_inr": round2(l.unrealized()), "identity_gap_inr": round2(identity), "closed_trades_sum_inr": round2(sum),
-		"attribution_gap_inr": round2(attrGap), "breaks": len(breaks), "details": breaks,
+		"attribution_gap_inr": round2(attrGap), "open_short_funding_inr": round2(openFunding), "breaks": len(breaks), "details": breaks,
 	}
 }
 

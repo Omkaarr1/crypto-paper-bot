@@ -100,7 +100,7 @@ func (f *Firm) bulletinView(cycle int64) any {
 		"equity_inr":       round2(eq),
 		"marked_at":        markedAt(l),
 		"total_return_pct": round2((eq - l.StartingCapital) / l.StartingCapital * 100),
-		"open_positions":   len(l.Positions),
+		"open_positions":   l.openPositions(),
 		"news":             news,
 	}
 }
@@ -311,6 +311,7 @@ func (f *Firm) bookView() any {
 		"starting_capital": l.StartingCapital, "realized_pnl_inr": round2(l.RealizedINR), "unrealized_pnl_inr": round2(l.unrealized()),
 		"fees_paid_inr": round2(l.FeesINR), "drawdown_pct": round2(l.drawdownPct()), "today_pnl_pct": round2(l.dailyPnLPct()),
 		"usdt_inr": l.USDTINR, "positions": pos,
+		"trend_desk": f.deskSummary(l),
 	}
 }
 
@@ -339,6 +340,19 @@ func (f *Firm) heldCoins() []string {
 	var out []string
 	for c := range l.Positions {
 		out = append(out, c)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// markCoins lists the coins held in either book (the Trend Desk's too).
+func (f *Firm) markCoins() []string {
+	l := f.book()
+	out := f.heldCoins()
+	for c := range l.Desk {
+		if l.Positions[c] == nil {
+			out = append(out, c)
+		}
 	}
 	sort.Strings(out)
 	return out
