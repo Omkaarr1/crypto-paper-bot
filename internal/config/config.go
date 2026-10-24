@@ -67,6 +67,17 @@ type Config struct {
 	SystematicSizeFraction float64 `json:"systematic_size_fraction"`
 	SystematicMaxPerCycle  int     `json:"systematic_max_per_cycle"`
 
+	// Trend Desk: rules-based trend following (internal/strategy), long when
+	// BTC is in an uptrend and short (paper perpetual futures) when it is in a
+	// downtrend, with a chandelier trailing stop and no profit target.
+	TrendDesk         bool    `json:"trend_desk"`
+	TrendShorts       bool    `json:"trend_shorts"`
+	TrendFilter       bool    `json:"trend_filter"` // committee buys need the coin above its 30d EMA and a BTC regime that is not risk-off
+	TrendATRMult      float64 `json:"trend_atr_mult"`
+	TrendRiskPct      float64 `json:"trend_risk_pct"`
+	TrendMaxPositions int     `json:"trend_max_positions"`
+	TrendMaxWeightPct float64 `json:"trend_max_weight_pct"`
+
 	LLMRetries        int           `json:"llm_retries"`
 	LLMRetryBackoff   time.Duration `json:"-"`
 	MinTargetProb     float64       `json:"min_target_prob"`
@@ -149,6 +160,14 @@ func Load() Config {
 		SystematicMinEV:        num("SYSTEMATIC_MIN_EV_PCT", 0.25),
 		SystematicSizeFraction: num("SYSTEMATIC_SIZE_FRACTION", 0.5),
 		SystematicMaxPerCycle:  integer("SYSTEMATIC_MAX_PER_CYCLE", 2),
+
+		TrendDesk:         boolean("TREND_DESK", true),
+		TrendShorts:       boolean("TREND_SHORTS", true),
+		TrendFilter:       boolean("TREND_FILTER", true),
+		TrendATRMult:      num("TREND_ATR_MULT", 4),
+		TrendRiskPct:      num("TREND_RISK_PCT", 1),
+		TrendMaxPositions: integer("TREND_MAX_POSITIONS", 10),
+		TrendMaxWeightPct: num("TREND_MAX_WEIGHT_PCT", 20),
 
 		LLMRetries:        integer("LLM_RETRIES", 3),
 		LLMRetryBackoff:   dur("LLM_RETRY_BACKOFF", 2*time.Second),

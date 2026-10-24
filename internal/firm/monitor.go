@@ -28,6 +28,7 @@ func (f *Firm) monitor(ctx context.Context) {
 		}
 		f.ledgerMu.Unlock()
 		f.refreshMarks(ctx)
+		f.accrueFunding()
 		f.checkExits(ctx)
 		l := f.book()
 		if time.Since(lastEquity) >= time.Minute {
@@ -43,7 +44,7 @@ func (f *Firm) monitor(ctx context.Context) {
 
 // refreshMarks fetches live prices for held coins and revalues the book.
 func (f *Firm) refreshMarks(ctx context.Context) {
-	held := f.heldCoins()
+	held := f.markCoins()
 	if len(held) == 0 {
 		return
 	}
@@ -109,10 +110,81 @@ func (f *Firm) checkExits(ctx context.Context) {
 			f.memo(0, "position_monitor", "cro", "alert", fmt.Sprintf("%s executed on %s", source, coin), orderLine(o), coin, fmt.Sprintf("order:%d", o.ID))
 		}
 	}
+	// The Trend Desk's trailing stops: below a long, above a short.
+	for _, p := range l.Desk {
+		short := p.Side == "short"
+		if p.StopUSDT <= 0 || p.LastUSDT <= 0 || (!short && p.LastUSDT > p.StopUSDT) || (short && p.LastUSDT < p.StopUSDT) {
+			continue
+		}
+		coin, side, what := p.Coin, "SELL", "long"
+		if short {
+			side, what = "COVER", "short"
+		}
+		why := fmt.Sprintf("price %.6g crossed the trailing stop %.6g on the desk's %s (initial stop %.6g)", p.LastUSDT, p.StopUSDT, what, p.InitStopUSDT)
+		f.log("warn", "risk", "position_monitor", 0, fmt.Sprintf("trail_stop triggered on %s: %s", coin, why), nil)
+		var o *model.Order
+		var tr *model.Trade
+		f.sysWork("position_monitor", 0, "Exit "+coin+" (trailing stop)", func() (string, string, error) {
+			var err error
+			o, tr, err = f.execute(ctx, execRequest{Coin: coin, Side: side, SellFraction: 1, Source: "trail_stop", Style: "aggressive",
+				MaxSlippageBps: f.cfg.MaxSlippageBps, Note: why, ProposalID: p.ProposalID, Book: "desk"})
+			if err != nil {
+				return "", "", err
+			}
+			return orderLine(o), orderEvidence(o), nil
+		})
+		if o != nil && o.Status != "rejected" {
+			f.announceFill(o, tr)
+			f.memo(0, "position_monitor", "cro", "alert", fmt.Sprintf("Trailing stop executed on the desk's %s %s", coin, what), orderLine(o), coin, fmt.Sprintf("order:%d", o.ID))
+		}
+	}
+}
+
+// accrueFunding settles perpetual funding on the Trend Desk's shorts at each
+// funding time (00:00, 08:00 and 16:00 UTC) at the coin's latest rate from the
+// Positioning Officer. A positive rate means longs pay shorts. Without a rate
+// the short pays the 0.01% baseline, the conservative side.
+func (f *Firm) accrueFunding() {
+	boundary := time.Now().UTC().Truncate(8 * time.Hour)
+	var st positioningState
+	f.ledgerMu.Lock()
+	defer f.ledgerMu.Unlock()
+	l := f.ledger
+	if !boundary.After(l.LastFundingAt) {
+		return
+	}
+	shorts := 0
+	for _, p := range l.Desk {
+		if p.Side == "short" {
+			shorts++
+		}
+	}
+	if shorts == 0 || l.LastFundingAt.IsZero() {
+		l.LastFundingAt = boundary
+		f.saveLedgerLocked()
+		return
+	}
+	f.store.GetState("positioning", &st)
+	for _, p := range l.Desk {
+		if p.Side != "short" || p.OpenedAt.After(boundary) {
+			continue
+		}
+		rate := -0.01
+		if pos := st.Coins[p.Coin]; pos != nil {
+			rate = pos.FundingPct
+		}
+		amt := p.Qty * p.LastUSDT * l.USDTINR * rate / 100
+		p.FundingINR += amt
+		l.Cash += amt
+		l.FundingINR += amt
+		l.RealizedINR += amt
+	}
+	l.LastFundingAt = boundary
+	f.saveLedgerLocked()
 }
 
 func (f *Firm) recordEquity(l *Ledger) {
-	f.store.AddEquity(model.EquityPoint{TS: time.Now(), Equity: round2(l.Equity()), Cash: round2(l.Cash), Invested: round2(l.invested()),
+	f.store.AddEquity(model.EquityPoint{TS: time.Now(), Equity: round2(l.Equity()), Cash: round2(l.Cash), Invested: round2(l.invested() + l.deskValue()),
 		Realized: round2(l.RealizedINR), Unrealized: round2(l.unrealized())})
 }
 
@@ -121,22 +193,50 @@ func (f *Firm) recordEquity(l *Ledger) {
 func (f *Firm) reconcile() map[string]any {
 	orders, _ := f.store.ListOrders(0, 100000)
 	l := f.book()
-	cash := l.StartingCapital
+	var breaks []string
+	cash := l.StartingCapital + l.FundingINR
 	qty := map[string]float64{}
+	desk := map[string]float64{} // signed: shorts negative
 	for _, o := range orders {
 		if o.Status == "rejected" {
 			continue
 		}
+		q := qty
+		if o.Book == "desk" {
+			q = desk
+		}
 		switch o.Side {
 		case "BUY":
 			cash -= o.NotionalINR + o.FeeINR
-			qty[o.Coin] += o.FilledQty
+			q[o.Coin] += o.FilledQty
 		case "SELL":
 			cash += o.NotionalINR - o.FeeINR
-			qty[o.Coin] -= o.FilledQty
+			q[o.Coin] -= o.FilledQty
+		case "SHORT":
+			cash -= o.NotionalINR + o.FeeINR
+			q[o.Coin] -= o.FilledQty
+		case "COVER":
+			cash += o.SettleINR
+			q[o.Coin] += o.FilledQty
 		}
 	}
-	var breaks []string
+	for coin, dq := range desk {
+		bq := 0.0
+		if p := l.Desk[coin]; p != nil {
+			bq = p.Qty
+			if p.Side == "short" {
+				bq = -bq
+			}
+		}
+		if math.Abs(dq-bq) > 1e-9*math.Max(1, math.Abs(dq)) && !(bq == 0 && math.Abs(dq)*priceOr(l, coin) < 1) {
+			breaks = append(breaks, fmt.Sprintf("desk %s: rebuilt %.8f vs book %.8f", coin, dq, bq))
+		}
+	}
+	for coin, p := range l.Desk {
+		if _, ok := desk[coin]; !ok {
+			breaks = append(breaks, fmt.Sprintf("desk %s: book holds %.8f with no executions", coin, p.Qty))
+		}
+	}
 	if math.Abs(cash-l.Cash) > 0.05 {
 		breaks = append(breaks, fmt.Sprintf("cash: rebuilt ₹%.2f vs book ₹%.2f", cash, l.Cash))
 	}
@@ -169,6 +269,9 @@ func priceOr(l *Ledger, coin string) float64 {
 	if p := l.Positions[coin]; p != nil {
 		return p.LastINR
 	}
+	if p := l.Desk[coin]; p != nil {
+		return p.LastINR
+	}
 	return 1
 }
 
@@ -190,7 +293,7 @@ func (f *Firm) lotTraces() map[string]*lotTrace {
 		lt := &lotTrace{BookQty: pos.Qty}
 		for i := len(orders) - 1; i >= 0; i-- { // oldest first
 			o := orders[i]
-			if o.Coin != coin || o.Status == "rejected" || o.TS.Before(pos.OpenedAt.Add(-time.Second)) {
+			if o.Coin != coin || o.Book == "desk" || o.Status == "rejected" || o.TS.Before(pos.OpenedAt.Add(-time.Second)) {
 				continue
 			}
 			switch o.Side {

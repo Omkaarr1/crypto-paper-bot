@@ -16,8 +16,12 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// Store has one writer connection and a pool of readers. In WAL mode readers
+// never wait for the writer, so the dashboard stays responsive while agents
+// write.
 type Store struct {
-	db *sql.DB
+	db *sql.DB // the single writer
+	rd *sql.DB // read-only pool
 	mu sync.Mutex
 }
 
@@ -53,20 +57,41 @@ CREATE TABLE IF NOT EXISTS equity (ts INTEGER PRIMARY KEY, doc TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, doc TEXT NOT NULL);
 `
 
+// Pragmas for every connection. synchronous=OFF means SQLite never calls
+// fsync: commits and WAL checkpoints hand pages to the OS and return. A crash
+// of the firm process or the container loses nothing (the OS still writes the
+// pages out); only a kernel panic or power loss before the OS flushes could
+// lose recent writes or damage the file.
+const pragmas = "_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(OFF)" +
+	"&_pragma=temp_store(MEMORY)&_pragma=mmap_size(268435456)"
+
 func Open(dir string) (*Store, error) {
-	dsn := "file:" + filepath.Join(dir, "firm.db") + "?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
-	db, err := sql.Open("sqlite", dsn)
+	path := "file:" + filepath.Join(dir, "firm.db") + "?" + pragmas
+	db, err := sql.Open("sqlite", path+"&_pragma=cache_size(-32768)&_pragma=journal_size_limit(67108864)")
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	db.SetConnMaxIdleTime(0)
 	if _, err := db.Exec(schema); err != nil {
+		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
-	return &Store{db: db}, nil
+	rd, err := sql.Open("sqlite", path+"&_pragma=cache_size(-16384)&_pragma=query_only(1)")
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	rd.SetMaxOpenConns(6)
+	rd.SetMaxIdleConns(6)
+	rd.SetConnMaxIdleTime(0)
+	return &Store{db: db, rd: rd}, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	s.rd.Close()
+	return s.db.Close()
+}
 
 func ms(t time.Time) int64 { return t.UnixMilli() }
 
@@ -142,7 +167,7 @@ func (s *Store) ListEvents(f EventFilter) ([]model.Event, error) {
 	}
 	q += " ORDER BY id DESC LIMIT ?"
 	args = append(args, limit(f.Limit, 100, 1000))
-	rows, err := s.db.Query(q, args...)
+	rows, err := s.rd.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -177,14 +202,9 @@ func limit(n, def, max int) int {
 // ---------- llm calls ----------
 
 func (s *Store) AddLLMCall(c *model.LLMCall) error {
-	res, err := s.db.Exec(`INSERT INTO llm_calls(ts,cycle_id,agent_id,model,stage,status,cost_usd,duration_ms,doc) VALUES(?,?,?,?,?,?,?,?,?)`,
-		ms(c.TS), c.CycleID, c.AgentID, c.Model, c.Stage, c.Status, c.CostUSD, c.DurationMS, "{}")
-	if err != nil {
-		return err
-	}
-	c.ID, _ = res.LastInsertId()
-	_, err = s.db.Exec(`UPDATE llm_calls SET doc=? WHERE id=?`, mustJSON(c), c.ID)
-	return err
+	return s.insertDoc(`INSERT INTO llm_calls(ts,cycle_id,agent_id,model,stage,status,cost_usd,duration_ms,doc) VALUES(?,?,?,?,?,?,?,?,'{}')`,
+		[]any{ms(c.TS), c.CycleID, c.AgentID, c.Model, c.Stage, c.Status, c.CostUSD, c.DurationMS},
+		func(id int64) { c.ID = id }, func() any { return c }, "llm_calls")
 }
 
 type LLMFilter struct {
@@ -211,13 +231,13 @@ func (s *Store) ListLLMCalls(f LLMFilter) ([]model.LLMCall, error) {
 	if f.Before > 0 {
 		where, args = append(where, "id < ?"), append(args, f.Before)
 	}
-	q := "SELECT doc FROM llm_calls"
+	q := "SELECT json_remove(doc,'$.system_prompt','$.prompt','$.response') FROM llm_calls"
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
 	q += " ORDER BY id DESC LIMIT ?"
 	args = append(args, limit(f.Limit, 50, 500))
-	rows, err := s.db.Query(q, args...)
+	rows, err := s.rd.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -230,7 +250,6 @@ func (s *Store) ListLLMCalls(f LLMFilter) ([]model.LLMCall, error) {
 		}
 		var c model.LLMCall
 		if json.Unmarshal([]byte(doc), &c) == nil {
-			c.SystemPrompt, c.Prompt, c.Response = "", "", ""
 			out = append(out, c)
 		}
 	}
@@ -239,7 +258,7 @@ func (s *Store) ListLLMCalls(f LLMFilter) ([]model.LLMCall, error) {
 
 func (s *Store) GetLLMCall(id int64) (*model.LLMCall, error) {
 	var doc string
-	if err := s.db.QueryRow(`SELECT doc FROM llm_calls WHERE id=?`, id).Scan(&doc); err != nil {
+	if err := s.rd.QueryRow(`SELECT doc FROM llm_calls WHERE id=?`, id).Scan(&doc); err != nil {
 		return nil, err
 	}
 	var c model.LLMCall
@@ -255,7 +274,7 @@ type AgentStats struct {
 }
 
 func (s *Store) AgentStats() (map[string]AgentStats, error) {
-	rows, err := s.db.Query(`SELECT agent_id, COUNT(*), SUM(CASE WHEN status='error' THEN 1 ELSE 0 END),
+	rows, err := s.rd.Query(`SELECT agent_id, COUNT(*), SUM(CASE WHEN status='error' THEN 1 ELSE 0 END),
 		COALESCE(SUM(cost_usd),0), COALESCE(AVG(duration_ms),0), MAX(ts) FROM llm_calls GROUP BY agent_id`)
 	if err != nil {
 		return nil, err
@@ -284,7 +303,7 @@ type Usage struct {
 
 func (s *Store) UsageSince(since time.Time) (Usage, error) {
 	u := Usage{ByModel: map[string]int{}, CostBy: map[string]float64{}}
-	rows, err := s.db.Query(`SELECT model, COUNT(*), SUM(CASE WHEN status='error' THEN 1 ELSE 0 END),
+	rows, err := s.rd.Query(`SELECT model, COUNT(*), SUM(CASE WHEN status='error' THEN 1 ELSE 0 END),
 		COALESCE(SUM(cost_usd),0), COALESCE(SUM(duration_ms),0) FROM llm_calls WHERE ts >= ? GROUP BY model`, ms(since))
 	if err != nil {
 		return u, err
@@ -313,29 +332,38 @@ func (s *Store) UsageSince(since time.Time) (Usage, error) {
 
 // ---------- generic JSON documents ----------
 
+// insertDoc inserts a row to learn its id, then stores the document (which
+// carries that id) in the same transaction, so the row reaches the WAL once.
 func (s *Store) insertDoc(q string, args []any, set func(id int64), doc func() any, table string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res, err := s.db.Exec(q, args...)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(q, args...)
 	if err != nil {
 		return err
 	}
 	id, _ := res.LastInsertId()
 	set(id)
-	_, err = s.db.Exec("UPDATE "+table+" SET doc=? WHERE id=?", mustJSON(doc()), id)
-	return err
+	if _, err = tx.Exec("UPDATE "+table+" SET doc=? WHERE id=?", mustJSON(doc()), id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) getDoc(table string, id int64, v any) error {
 	var doc string
-	if err := s.db.QueryRow("SELECT doc FROM "+table+" WHERE id=?", id).Scan(&doc); err != nil {
+	if err := s.rd.QueryRow("SELECT doc FROM "+table+" WHERE id=?", id).Scan(&doc); err != nil {
 		return err
 	}
 	return json.Unmarshal([]byte(doc), v)
 }
 
 func listDocs[T any](s *Store, q string, args ...any) ([]T, error) {
-	rows, err := s.db.Query(q, args...)
+	rows, err := s.rd.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -375,9 +403,15 @@ func (s *Store) ListCycles(n int) ([]model.Cycle, error) {
 	return listDocs[model.Cycle](s, `SELECT doc FROM cycles ORDER BY id DESC LIMIT ?`, limit(n, 50, 500))
 }
 
+// ListCycleSummaries is ListCycles without the per-stage records and outputs,
+// which the cycles table does not show (a full cycle document is up to ~250 KB).
+func (s *Store) ListCycleSummaries(n int) ([]model.Cycle, error) {
+	return listDocs[model.Cycle](s, `SELECT json_remove(doc,'$.stages') FROM cycles ORDER BY id DESC LIMIT ?`, limit(n, 50, 500))
+}
+
 func (s *Store) CountCycles() int {
 	var n int
-	s.db.QueryRow(`SELECT COUNT(*) FROM cycles`).Scan(&n)
+	s.rd.QueryRow(`SELECT COUNT(*) FROM cycles`).Scan(&n)
 	return n
 }
 
@@ -630,7 +664,7 @@ func (s *Store) ListEquity(since time.Time, max int) ([]model.EquityPoint, error
 
 func (s *Store) GetState(key string, v any) (bool, error) {
 	var doc string
-	err := s.db.QueryRow(`SELECT doc FROM state WHERE key=?`, key).Scan(&doc)
+	err := s.rd.QueryRow(`SELECT doc FROM state WHERE key=?`, key).Scan(&doc)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}

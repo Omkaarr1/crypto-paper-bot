@@ -211,8 +211,9 @@ type Order struct {
 	CycleID        int64     `json:"cycle_id"`
 	TS             time.Time `json:"ts"`
 	Coin           string    `json:"coin"`
-	Side           string    `json:"side"`   // BUY, SELL
-	Source         string    `json:"source"` // committee, stop_loss, take_profit
+	Side           string    `json:"side"`           // BUY, SELL; SHORT, COVER for the Trend Desk's futures shorts
+	Source         string    `json:"source"`         // committee, stop_loss, take_profit, trend_desk, trend_exit, trail_stop
+	Book           string    `json:"book,omitempty"` // "desk" for the Trend Desk's book, empty for the main book
 	Style          string    `json:"style"`
 	RequestedINR   float64   `json:"requested_inr"`
 	RequestedQty   float64   `json:"requested_qty"`
@@ -238,6 +239,7 @@ type Order struct {
 	ImplShortfall  float64   `json:"implementation_shortfall_inr"`
 	Confirmed      bool      `json:"confirmed"`
 	ConfirmNote    string    `json:"confirm_note,omitempty"`
+	SettleINR      float64   `json:"settle_inr,omitempty"` // cash a COVER returned (collateral ± P&L − fee)
 }
 
 // Trade is a realised (closed or partially closed) round trip.
@@ -257,10 +259,13 @@ type Trade struct {
 	ExitReason   string    `json:"exit_reason"`
 	ProposalID   int64     `json:"entry_proposal_id"`
 	Reviewed     bool      `json:"reviewed"`
-	// P&L attribution: PnL = MarketPnL − ExecutionCost − Fees (exactly).
+	Book         string    `json:"book,omitempty"` // "desk" for the Trend Desk
+	Side         string    `json:"side,omitempty"` // "short" for a futures short
+	// P&L attribution: PnL = MarketPnL − ExecutionCost − Fees + Funding (exactly).
 	MarketPnLINR float64 `json:"market_pnl_inr"`
 	ExecCostINR  float64 `json:"execution_cost_inr"`
 	FeesINR      float64 `json:"fees_inr"`
+	FundingINR   float64 `json:"funding_inr,omitempty"` // perpetual funding received (+) or paid (−) by a short
 	// Forecasts made at entry, kept for calibration.
 	PMWinProb   float64 `json:"pm_win_prob"`
 	MechWinProb float64 `json:"mech_win_prob"`
@@ -290,6 +295,13 @@ type Position struct {
 	ValueINR      float64   `json:"value_inr"`
 	UnrealizedINR float64   `json:"unrealized_inr"`
 	UnrealizedPct float64   `json:"unrealized_pct"`
+	// Trend Desk positions only.
+	Book         string  `json:"book,omitempty"`         // "desk"
+	Side         string  `json:"side,omitempty"`         // "short" for a futures short, empty for a long
+	ExtremeUSDT  float64 `json:"extreme_usdt,omitempty"` // highest close since entry (long) or lowest (short), for the trailing stop
+	InitStopUSDT float64 `json:"initial_stop_usdt,omitempty"`
+	FundingINR   float64 `json:"funding_inr,omitempty"` // funding received (+) or paid (−) while open
+	EntryReason  string  `json:"entry_reason,omitempty"`
 }
 
 // EquityPoint is one mark-to-market snapshot of the book.

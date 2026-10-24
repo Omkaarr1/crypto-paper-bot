@@ -21,6 +21,7 @@ var stageDefs = []stageDef{
 	{"market_data", "Market Data", "technology", "market_data_engineer"},
 	{"learning", "Learning & Recovery Plan", "risk", "recovery_decider"},
 	{"intel", "Reporting Officers", "research", "news_officer"},
+	{"trend_desk", "Trend Desk", "quant", "trend_trader"},
 	{"screening", "Quant Screen", "quant", "signal_engine"},
 	{"research", "Research & Forecast Panel", "research", "head_research"},
 	{"consensus", "Consensus & Confirmation", "research", "forecast_aggregator"},
@@ -226,7 +227,7 @@ var sysStage = map[string]string{
 	"calibration_analyst": "settlement", "systematic_trader": "portfolio",
 	"trade_learner": "learning", "recovery_decider": "learning",
 	"math_analyst_1": "math", "math_analyst_2": "math", "math_analyst_3": "math", "market_risk": "risk", "liquidity_risk": "risk",
-	"positioning_officer": "intel", "risk_allocator": "portfolio",
+	"positioning_officer": "intel", "risk_allocator": "portfolio", "trend_trader": "trend_desk",
 }
 
 // touch records that agent took part in the stage with key (or the stage
@@ -343,15 +344,16 @@ func (f *Firm) runCycle(ctx context.Context, trigger string) {
 	r.publish()
 
 	steps := []func(*model.StageRecord) (string, any, error){
-		r.marketData, r.learningStage, nil, r.screening, r.research, r.consensus, r.synthesis, r.math, r.portfolio,
+		r.marketData, r.learningStage, nil, r.trendDesk, r.screening, r.research, r.consensus, r.synthesis, r.math, r.portfolio,
 		r.risk, r.approval, r.execution, r.settlement, r.lossAuditStage, r.followups, r.reporting,
 	}
 	// Stages in the same group run concurrently: the research notes and the
 	// math desk; the loss audit and the follow-ups. The reporting officers
 	// (2) run in the background alongside everything up to portfolio
-	// construction. The loss audit runs after settlement, so the next cycle
-	// starts with it.
-	groups := [][]int{{0}, {1}, {2}, {3}, {4}, {5}, {6, 7}, {8}, {9}, {10}, {11}, {12}, {13, 14}, {15}}
+	// construction. The Trend Desk (3) trades before the committee so its
+	// rules-based orders are in the book the committee sees. The loss audit
+	// runs after settlement, so the next cycle starts with it.
+	groups := [][]int{{0}, {1}, {2}, {3}, {4}, {5}, {6}, {7, 8}, {9}, {10}, {11}, {12}, {13}, {14, 15}, {16}}
 	status := "completed"
 	for _, g := range groups {
 		if ctx.Err() != nil {
@@ -1054,6 +1056,7 @@ func (r *cycleRun) portfolio(st *model.StageRecord) (string, any, error) {
 		addLine += "\n- Holdings whose add qualifies this cycle exactly as a new buy would (consensus EV, confirmations and panel gate): " + strings.Join(addNotes, "; ") + ". Propose an add as a BUY of the held coin at its consensus entry, stop and target, sized calculator × size multiple, and rank it with the new ideas by expected rupees. When there are no new ideas, the adds are this cycle's positive-EV trades."
 	}
 
+	l0 := f.book()
 	var pm pmOut
 	_, err := f.callAgent(r.ctx, callSpec{
 		Agent: "pm", Stage: "portfolio", Task: "Portfolio decision", CycleID: r.c.ID, Focus: scope, AllowTasks: true,
@@ -1065,10 +1068,10 @@ Rules (hard limits are enforced automatically afterwards, so stay within them):
 - Position slots: %d of %d in use. The limit counts coins, not trades. A BUY in a coin already held adds to that position and uses no slot; the whole position then carries the add's stop, target and time stop, so propose an add at that coin's consensus levels and size it with its size_multiple. A full SELL (sell_fraction 1) frees its slot for a BUY in this same cycle. When slots are short, rank adds and new entries together by expected rupees (EV %% × size).
 - Propose every idea with positive expected value after round-trip costs (%.2f%% fees plus the coin's quoted spread; use the math desk's optimised levels and probabilities). Idle cash earns nothing; put capital to work when the edge is positive.
 - Size by conviction, not all-or-nothing: calculator size (it already includes the recovery scale and the idea's learned multiple) × the consensus size_multiple (0.5–1.0 from the confirmation checklist). ZERO only when the consensus expected value is negative. Every position carries a pre-approved time stop at the math desk's horizon, so a thesis that fails to play out is exited automatically.
-- A systematic sleeve will also take probe positions mechanically in high-EV coins you do not propose; your discretionary proposals take precedence.
+- A systematic sleeve will also take probe positions mechanically in high-EV coins you do not propose; your discretionary proposals take precedence.%s
 - Use the position-sizing calculator as given (quantity = risk budget ÷ planned loss per unit, cross-checked with half-Kelly, the volatility forecast and the cap). After you propose, the firm recomputes it at your exact levels and the risk engine fits the size to every limit, so do not recompute it; explain only a deliberate deviation from its size.
 - Do not recompute numbers the firm has already computed (house EV, probabilities, costs, the quant desk's measures, holdings' values): use them as given and spend your reasoning on the decision.
-- At most %d proposals.%s`, orNone(r.held), f.cfg.MinStopPct, f.cfg.MaxStopPct, f.cfg.MinRewardRisk, f.cfg.MaxRiskPerTradePct, f.cfg.MaxPositionPct, len(r.held), f.cfg.MaxOpenPositions, 2*f.cfg.FeeRate*100, f.cfg.IdeasPerCycle+len(r.held), addLine),
+- At most %d proposals.%s`, orNone(r.held), f.cfg.MinStopPct, f.cfg.MaxStopPct, f.cfg.MinRewardRisk, f.cfg.MaxRiskPerTradePct, f.cfg.MaxPositionPct, l0.openPositions(), f.cfg.MaxOpenPositions, 2*f.cfg.FeeRate*100, f.deskNote(l0), f.cfg.IdeasPerCycle+len(r.held), addLine),
 		Schema: pmSchema(),
 		Sections: func(p *Pack) {
 			p.Add(ScopeSynthesis, "Research synthesis and position reviews", r.synth)
@@ -1100,6 +1103,10 @@ Rules (hard limits are enforced automatically afterwards, so stay within them):
 		}
 		if action == "SELL" && l.Positions[coin] == nil {
 			f.log("warn", "risk", "pm", r.c.ID, "Ignored SELL proposal for "+coin+": not held", nil)
+			continue
+		}
+		if l.Desk[coin] != nil {
+			f.log("warn", "risk", "pm", r.c.ID, fmt.Sprintf("Ignored %s proposal for %s: the Trend Desk holds it", action, coin), nil)
 			continue
 		}
 		seen[coin] = true
@@ -2193,7 +2200,7 @@ func (r *cycleRun) systematicSleeve(seen map[string]bool) {
 	var picks []*model.Forecast
 	for _, c := range r.candidates {
 		fc := r.forecasts[c]
-		if fc == nil || !fc.Selected || fc.Recommend != "buy" || seen[c] || l.Positions[c] != nil || fc.Consensus.EVPct < f.cfg.SystematicMinEV || fc.ConfirmScore < f.cfg.SystematicMinConf {
+		if fc == nil || !fc.Selected || fc.Recommend != "buy" || seen[c] || l.held(c) || fc.Consensus.EVPct < f.cfg.SystematicMinEV || fc.ConfirmScore < f.cfg.SystematicMinConf {
 			continue
 		}
 		picks = append(picks, fc)
@@ -2203,7 +2210,7 @@ func (r *cycleRun) systematicSleeve(seen map[string]bool) {
 		picks = picks[:f.cfg.SystematicMaxPerCycle]
 	}
 	// Only as many probes as there are free position slots after the PM's buys.
-	slots := f.cfg.MaxOpenPositions - len(l.Positions)
+	slots := f.cfg.MaxOpenPositions - l.openPositions()
 	for _, p := range r.proposals {
 		if p.Action == "BUY" && l.Positions[p.Coin] == nil {
 			slots--

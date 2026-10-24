@@ -133,8 +133,23 @@ func (f *Firm) proposalX(p *model.Proposal) []float64 {
 
 // episodes groups closed trades by entry proposal, oldest first. Positions
 // still partly open are left out until they close.
+// committeeTrades drops the Trend Desk's trades: the outcome learner, the
+// loss audit and the recovery plan judge the committee's process, and the
+// desk's rules (a low hit rate with large winners, by design) would distort
+// them.
+func committeeTrades(ts []model.Trade) []model.Trade {
+	out := ts[:0:0]
+	for _, t := range ts {
+		if t.Book != "desk" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 func (f *Firm) episodes() []episode {
 	trades, _ := f.store.ListTrades(5000)
+	trades = committeeTrades(trades)
 	l := f.book()
 	byProp := map[int64]*episode{}
 	for i := len(trades) - 1; i >= 0; i-- {
@@ -463,7 +478,11 @@ func (f *Firm) recoveryPlan() *recoveryPlan {
 	eq := l.Equity()
 	plan := &recoveryPlan{At: time.Now(), EquityINR: round2(eq), PeakEquityINR: round2(l.PeakEquity), DrawdownPct: round2(l.drawdownPct()),
 		DayPnLPct: round2(l.dailyPnLPct()), LossToRecoverINR: round2(math.Max(0, l.PeakEquity-eq)), OpenLosers: []loserView{}}
-	trades, _ := f.store.ListTrades(50)
+	trades, _ := f.store.ListTrades(200)
+	trades = committeeTrades(trades)
+	if len(trades) > 50 {
+		trades = trades[:50]
+	}
 	for _, t := range trades {
 		if t.PnLINR > 0 {
 			break

@@ -69,6 +69,7 @@ type Firm struct {
 	run         *cycleRun
 	latencyMin  float64 // EWMA of market-snapshot → execution delay, minutes
 	delist      []market.Delisting
+	trend       trendCache // the Trend Desk's hourly history and signals
 
 	runNow  chan string
 	reviewQ chan int64
@@ -100,6 +101,9 @@ func New(cfg config.Config, st *store.Store, bus *events.Bus) (*Firm, error) {
 		}
 		if l.LastStopOut == nil {
 			l.LastStopOut = map[string]time.Time{}
+		}
+		if l.Desk == nil {
+			l.Desk = map[string]*model.Position{}
 		}
 		f.ledger = &l
 	} else {
