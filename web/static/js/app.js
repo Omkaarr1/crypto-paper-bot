@@ -1,5 +1,7 @@
 // App shell: navigation, routing, live event stream, top bar and toasts.
 import { html, raw, icon, api, post, setOrg, org, toast, inr, pct, cls, dur, agentName, tween } from "./ui.js";
+import { startLive } from "./live.js";
+import { renderLogin } from "./login.js";
 
 const NAV = [
   ["Firm", [
@@ -34,7 +36,7 @@ const NAV = [
 ];
 const TITLES = Object.fromEntries(NAV.flatMap(([, items]) => items.map(([k, t]) => [k, t])));
 
-const state = { status: null, equity: null, live: false, listeners: [], page: null, route: null };
+const state = { status: null, equity: null, live: false, db: "off", listeners: [], page: null, route: null };
 
 function shell() {
   document.body.innerHTML = String(html`
@@ -61,6 +63,7 @@ function shell() {
           <span class="pill hide-sm" id="equity-pill">…</span>
           <button class="btn" id="btn-pause">${icon("pause")}<span>Pause</span></button>
           <button class="btn primary" id="btn-run">${icon("play")}<span>Run cycle now</span></button>
+          ${state.auth?.enabled ? html`<button class="btn ghost" id="btn-logout" title="Signed in as ${state.auth.email}">${icon("lock")}<span>Sign out</span></button>` : ""}
         </div>
       </header>
       <main class="content" id="content"></main>
@@ -68,6 +71,10 @@ function shell() {
   </div>
   <div class="toasts"></div>`);
   document.getElementById("menu").onclick = () => document.getElementById("sidebar").classList.toggle("open");
+  document.getElementById("btn-logout")?.addEventListener("click", async () => {
+    await fetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+    location.reload();
+  });
   document.getElementById("btn-run").onclick = async () => {
     const r = await post("/control/run");
     toast(r.queued ? "Cycle queued" : "A cycle is already running", r.queued ? "The firm will start a full trading cycle now." : "Wait for it to finish.", r.queued ? "success" : "warn", "play");
@@ -105,9 +112,25 @@ function renderEquity(m) {
   document.getElementById("equity-pill").innerHTML = String(html`<span class="text-2">Equity</span><b class="num">${inr(m.equity)}</b><span class="num ${cls(m.total_return_pct)}">${pct(m.total_return_pct)}</span>`);
 }
 
+// The pill shows the firm's event stream and, when Neon Realtime is on, the
+// database's live queries.
+const DB_LABEL = { live: "Neon live", connecting: "Neon connecting", error: "Neon offline" };
 function setLive(on) {
-  state.live = on;
-  document.getElementById("live-pill").innerHTML = String(on ? html`<span class="dot live"></span><span>Live</span>` : html`<span class="dot off"></span><span>Reconnecting</span>`);
+  if (on !== undefined) state.live = on;
+  const db = DB_LABEL[state.db] ? html`<span class="sep"></span><span class="dot ${state.db === "live" ? "live" : "off"}"></span><span title="Neon Realtime live queries">${DB_LABEL[state.db]}</span>` : "";
+  document.getElementById("live-pill").innerHTML = String(state.live ? html`<span class="dot live"></span><span>Live</span>${db}` : html`<span class="dot off"></span><span>Reconnecting</span>${db}`);
+}
+
+function setDB(status) {
+  state.db = status;
+  setLive();
+}
+
+// dispatch hands a message to the open page's listeners.
+function dispatch(msg) {
+  for (const l of state.listeners) {
+    try { l(msg); } catch (err) { console.error(err); }
+  }
 }
 
 // ---------- live stream ----------
@@ -119,9 +142,7 @@ function connect() {
     let msg;
     try { msg = JSON.parse(e.data); } catch { return; }
     global(msg);
-    for (const l of state.listeners) {
-      try { l(msg); } catch (err) { console.error(err); }
-    }
+    dispatch(msg);
   };
 }
 
@@ -186,6 +207,9 @@ async function route() {
   const ctx = {
     el: page, params, query, status: () => state.status,
     on: (fn) => state.listeners.push(fn),
+    // pin places a node above the page content, outside what set replaces,
+    // so it keeps its state across refreshes (it leaves with the page).
+    pin: (node) => page.before(node),
     setTitle: (t, c) => { title.textContent = t; if (c) crumbs.innerHTML = String(c); document.title = `${t} · ${org.firm}`; },
     // set replaces page content; refreshes after the first render skip entrance animations.
     set: (content, { animate = false } = {}) => {
@@ -206,6 +230,11 @@ async function route() {
 }
 
 async function boot() {
+  // Sign-in comes first when the dashboard is behind Neon Auth.
+  let auth = {};
+  try { auth = await (await fetch("/api/auth/status", { cache: "no-store" })).json(); } catch {}
+  if (auth.enabled && !auth.signed_in) return renderLogin(auth);
+  state.auth = auth;
   shell();
   try {
     const o = await api("/org");
@@ -220,6 +249,7 @@ async function boot() {
     toast("Could not reach the firm", e.message, "danger", "alert");
   }
   connect();
+  startLive(dispatch, setDB);
   window.addEventListener("hashchange", route);
   route();
   setInterval(renderTop, 1000);

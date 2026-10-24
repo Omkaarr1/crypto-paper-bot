@@ -1,12 +1,13 @@
-import { html, api, icon, card, statusBadge, sideBadge, chainView, inr, pct, price, dateTime, empty, debounce } from "../ui.js";
+import { html, api, icon, card, statusBadge, sideBadge, chainView, inr, pct, price, dateTime, empty, debounce, pager, pageQuery, moreButton, bindMore } from "../ui.js";
 import { openProposal } from "./common.js";
 
 let filter = "";
 
-function view(props) {
-  const counts = props.reduce((m, p) => ((m[p.status] = (m[p.status] || 0) + 1), m), {});
-  const shown = props.filter((p) => !filter || p.status === filter);
-  const tabs = [["", "All", props.length], ["proposed", "In review", counts.proposed || 0], ["approved", "Approved", counts.approved || 0], ["executed", "Executed", counts.executed || 0], ["rejected", "Rejected", counts.rejected || 0], ["expired", "Expired", counts.expired || 0], ["failed", "Failed", counts.failed || 0]];
+// view shows a page of proposals (already of the chosen status) with the
+// counts per status, which the database keeps.
+function view(shown, counts) {
+  const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  const tabs = [["", "All", total], ["proposed", "In review", counts.proposed || 0], ["approved", "Approved", counts.approved || 0], ["executed", "Executed", counts.executed || 0], ["rejected", "Rejected", counts.rejected || 0], ["expired", "Expired", counts.expired || 0], ["failed", "Failed", counts.failed || 0]];
   return html`
   <div class="card anim" style="padding:14px 18px">
     <div class="row wrap"><div class="small text-2" style="max-width:720px">Every money decision passes seven gates: two deterministic engines (hard risk limits incl. portfolio VaR, stress and latency bandwidth; policy rules), three independent approvers ruling in parallel (Desk Head, CRO, CCO), <b>the CIO's final decision</b>, and a freshness gate that re-prices the order live and refuses any trade already played out. Approvers may cut size but never increase it; any rejection stops the trade.</div>
@@ -29,12 +30,17 @@ function view(props) {
 }
 
 export async function render(ctx) {
-  let props = [];
+  const pages = () => pager((before) => pageQuery(`/proposals${filter ? `?status=${filter}` : ""}`, before));
+  let props = pages(), counts = {};
+  const show = (animate) => {
+    ctx.set(html`${view(props.items, counts)}${moreButton(props)}`, { animate });
+    ctx.el.querySelectorAll("[data-f]").forEach((b) => (b.onclick = () => { filter = b.dataset.f; props = pages(); load(false); }));
+    ctx.el.querySelectorAll("[data-proposal]").forEach((r) => (r.onclick = () => openProposal(props.items.find((p) => p.id == r.dataset.proposal))));
+    bindMore(ctx.el, props, () => show(false));
+  };
   const load = async (animate) => {
-    props = await api("/proposals?limit=300");
-    ctx.set(view(props), { animate });
-    ctx.el.querySelectorAll("[data-f]").forEach((b) => (b.onclick = () => { filter = b.dataset.f; load(false); }));
-    ctx.el.querySelectorAll("[data-proposal]").forEach((r) => (r.onclick = () => openProposal(props.find((p) => p.id == r.dataset.proposal))));
+    [counts] = await Promise.all([api("/proposals/counts"), props.items.length ? props.refresh() : props.first()]);
+    show(animate);
   };
   await load(true);
   const refresh = debounce(() => load(false), 1000);

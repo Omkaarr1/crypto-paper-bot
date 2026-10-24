@@ -1,10 +1,16 @@
-import { html, api, card, avatar, agentLink, statusBadge, dateTime, empty, debounce, titleCase } from "../ui.js";
+import { html, api, card, avatar, agentLink, statusBadge, dateTime, empty, debounce, titleCase, pager, pageQuery, moreButton, bindMore } from "../ui.js";
 
 let status = "";
 
 export async function render(ctx) {
+  const pages = () => pager((before) => pageQuery(`/tasks${status ? `?status=${status}` : ""}`, before));
+  let p = pages();
   const load = async (animate) => {
-    const tasks = await api(`/tasks?limit=400${status ? "&status=" + status : ""}`);
+    await (p.items.length ? p.refresh() : p.first());
+    show(animate);
+  };
+  const show = (animate) => {
+    const tasks = p.items;
     const tabs = [["", "All"], ["queued", "Queued"], ["running", "Running"], ["done", "Done"], ["failed", "Failed"], ["denied", "Denied"]];
     ctx.set(html`
       <div class="card anim" style="padding:14px 18px"><div class="row wrap">
@@ -17,8 +23,9 @@ export async function render(ctx) {
         ${t.context ? html`<div class="tiny muted">${t.context}</div>` : ""}
         ${t.answer ? html`<div class="m-body mt-s"><b>Answer</b> (confidence ${t.confidence}): ${t.answer}</div>` : ""}
         ${t.evidence?.length ? html`<ul class="list-plain small text-2">${t.evidence.map((e) => html`<li>${e}</li>`)}</ul>` : ""}
-        ${t.error ? html`<div class="small down mt-s">${t.error}</div>` : ""}</div></div>`)}` : empty("No tasks", "", "task"), { flush: true })}</div>`, { animate });
-    ctx.el.querySelectorAll("[data-s]").forEach((b) => (b.onclick = () => { status = b.dataset.s; load(false); }));
+        ${t.error ? html`<div class="small down mt-s">${t.error}</div>` : ""}</div></div>`)}${moreButton(p)}` : empty("No tasks", "", "task"), { flush: true })}</div>`, { animate });
+    ctx.el.querySelectorAll("[data-s]").forEach((b) => (b.onclick = () => { status = b.dataset.s; p = pages(); load(false); }));
+    bindMore(ctx.el, p, () => show(false));
   };
   await load(true);
   const refresh = debounce(() => load(false), 1000);

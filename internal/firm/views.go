@@ -361,44 +361,39 @@ func (f *Firm) Lifecycle(id int64) (map[string]any, error) {
 			out["forecast"] = fc
 		}
 	}
-	orders, _ := f.store.ListOrders(p.CycleID, 0)
+	// Indexed lookups: the proposal's orders, its trades, their exit orders
+	// and reviews (not every order, trade and review the firm has made).
+	orders, _ := f.store.ListOrdersByProposal(p.ID)
 	var entry []model.Order
 	for _, o := range orders {
-		if o.ProposalID == p.ID {
+		if o.CycleID == p.CycleID {
 			entry = append(entry, o)
 		}
 	}
 	out["orders"] = entry
-	trades, _ := f.store.ListTrades(10000)
-	var closed []model.Trade
-	exitIDs := map[int64]bool{}
-	for _, t := range trades {
-		if t.ProposalID == p.ID || (p.Action == "SELL" && p.OrderID > 0 && t.OrderID == p.OrderID) {
-			closed = append(closed, t)
-			exitIDs[t.OrderID] = true
-		}
+	sellOrder := int64(-1)
+	if p.Action == "SELL" && p.OrderID > 0 {
+		sellOrder = p.OrderID
 	}
+	closed, _ := f.store.ListTradesFor(p.ID, sellOrder)
 	out["trades"] = closed
+	var exitIDs []int64
+	refs := make([]string, len(closed))
+	for i, t := range closed {
+		exitIDs = append(exitIDs, t.OrderID)
+		refs[i] = fmt.Sprintf("trade:%d", t.ID)
+	}
 	if len(exitIDs) > 0 {
-		all, _ := f.store.ListOrders(0, 5000)
+		all, _ := f.store.ListOrdersByID(exitIDs)
 		var exits []model.Order
 		for _, o := range all {
-			if exitIDs[o.ID] && o.ProposalID != p.ID {
+			if o.ProposalID != p.ID {
 				exits = append(exits, o)
 			}
 		}
 		out["exit_orders"] = exits
 	}
-	reviews, _ := f.store.ListReports("review", 500)
-	var rv []model.Report
-	for _, r := range reviews {
-		for _, t := range closed {
-			if r.Ref == fmt.Sprintf("trade:%d", t.ID) {
-				rv = append(rv, r)
-			}
-		}
-	}
-	out["reviews"] = rv
+	out["reviews"], _ = f.store.ListReportsByRef("review", refs)
 	l := f.book()
 	if pos := l.Positions[p.Coin]; pos != nil && pos.ProposalID == p.ID {
 		out["position"] = pos

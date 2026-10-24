@@ -1,4 +1,4 @@
-import { html, api, card, avatar, agentLink, agentName, statusBadge, dateTime, empty, md, titleCase } from "../ui.js";
+import { html, api, card, avatar, agentLink, agentName, statusBadge, dateTime, empty, md, titleCase, pager, pageQuery, moreButton, bindMore } from "../ui.js";
 import { openCall } from "./common.js";
 
 let kind = "";
@@ -22,9 +22,14 @@ function reader(r) {
 }
 
 export async function render(ctx) {
-  let reports = [];
+  const pages = () => pager((before) => pageQuery(`/reports${kind ? `?kind=${kind}` : ""}`, before));
+  let p = pages();
   const load = async (animate) => {
-    reports = await api(`/reports?limit=200${kind ? "&kind=" + kind : ""}`);
+    await (p.items.length ? p.refresh() : p.first());
+    show(animate);
+  };
+  const show = (animate) => {
+    const reports = p.items;
     if (!selected || !reports.find((r) => r.id === selected)) selected = reports[0]?.id ?? null;
     const cur = reports.find((r) => r.id === selected);
     ctx.set(html`
@@ -32,11 +37,12 @@ export async function render(ctx) {
       <div class="grid g-1-2 anim">
         ${card(null, reports.length ? html`<ul class="feed scroll-y" style="max-height:calc(100vh - 220px)">${reports.map((r) => html`<li data-id="${r.id}" style="cursor:pointer;${r.id === selected ? "background:var(--primary-soft)" : ""}">
           ${avatar(r.agent_id, "sm")}<div style="min-width:0"><div class="msg bold">${r.title}</div><div class="meta">${titleCase(r.kind)} · ${agentName(r.agent_id)} · ${dateTime(r.ts)}</div>
-          ${r.headline ? html`<div class="small text-2">${r.headline.slice(0, 110)}</div>` : ""}</div></li>`)}</ul>` : empty("No reports yet", "", "report"), { flush: true })}
+          ${r.headline ? html`<div class="small text-2">${r.headline.slice(0, 110)}</div>` : ""}</div></li>`)}</ul>${moreButton(p)}` : empty("No reports yet", "", "report"), { flush: true })}
         <div>${reader(cur)}</div>
       </div>`, { animate });
-    ctx.el.querySelectorAll("[data-kind]").forEach((b) => (b.onclick = () => { kind = b.dataset.kind; selected = null; load(false); }));
-    ctx.el.querySelectorAll("[data-id]").forEach((li) => (li.onclick = () => { selected = Number(li.dataset.id); load(false); }));
+    ctx.el.querySelectorAll("[data-kind]").forEach((b) => (b.onclick = () => { kind = b.dataset.kind; selected = null; p = pages(); load(false); }));
+    ctx.el.querySelectorAll("[data-id]").forEach((li) => (li.onclick = () => { selected = Number(li.dataset.id); show(false); }));
+    bindMore(ctx.el, p, () => show(false));
     ctx.el.querySelectorAll("[data-call]").forEach((b) => (b.onclick = () => openCall(b.dataset.call)));
   };
   await load(true);

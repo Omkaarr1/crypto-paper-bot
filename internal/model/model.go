@@ -315,6 +315,28 @@ type EquityPoint struct {
 	Unrealized float64   `json:"unrealized"`
 }
 
+// Tick is the book marked to market at one monitor pass (every
+// MONITOR_INTERVAL): what the dashboard's live P&L chart streams.
+type Tick struct {
+	TS         time.Time  `json:"ts"`
+	Equity     float64    `json:"equity"`
+	PnL        float64    `json:"pnl"`     // equity − starting capital
+	DayPnL     float64    `json:"day_pnl"` // equity − equity at the start of the IST day
+	Realized   float64    `json:"realized"`
+	Unrealized float64    `json:"unrealized"`
+	Marks      []TickMark `json:"marks"`
+}
+
+// TickMark is one open position at a tick.
+type TickMark struct {
+	Coin   string  `json:"coin"`
+	Book   string  `json:"book"` // committee or desk
+	Side   string  `json:"side"` // long or short
+	Price  float64 `json:"price"`
+	PnL    float64 `json:"pnl"` // unrealised, INR
+	PnLPct float64 `json:"pnl_pct"`
+}
+
 // Finding is one internal-audit observation.
 type Finding struct {
 	Severity       string `json:"severity"`

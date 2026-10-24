@@ -1,12 +1,17 @@
-import { html, api, kpi, card, agentLink, statusBadge, dateTime, dur, usd, empty, debounce, modelLabel, num, org } from "../ui.js";
+import { html, api, kpi, card, agentLink, statusBadge, dateTime, dur, usd, empty, debounce, modelLabel, num, org, pager, pageQuery, moreButton, bindMore } from "../ui.js";
 import { openCall } from "./common.js";
 
 let agent = "";
 
 export async function render(ctx) {
+  const pages = () => pager((before) => pageQuery(`/llm-calls${agent ? `?agent=${agent}` : ""}`, before));
+  let p = pages(), ov;
   const load = async (animate) => {
-    const [calls, ov] = await Promise.all([api(`/llm-calls?limit=400${agent ? "&agent=" + agent : ""}`), api("/overview")]);
-    const t = ov.usage_today, all = ov.usage_all;
+    [, ov] = await Promise.all([p.items.length ? p.refresh() : p.first(), api("/overview")]);
+    show(animate);
+  };
+  const show = (animate) => {
+    const calls = p.items, t = ov.usage_today, all = ov.usage_all;
     ctx.set(html`
       <div class="kpis anim" style="grid-template-columns:repeat(5,minmax(0,1fr))">
         ${kpi({ label: "Calls today", value: t.calls, delta: `${all.calls} all time`, ico: "brain" })}
@@ -22,9 +27,10 @@ export async function render(ctx) {
           <td class="num">${num(c.input_tokens + c.cache_read_tokens + c.cache_write_tokens, 0)}</td><td class="num">${num(c.output_tokens, 0)}</td><td class="num">${num(c.thinking_tokens, 0)}</td>
           <td class="num">${usd(c.cost_usd, 4)}</td><td>${statusBadge(c.status)}</td></tr>`)}</tbody></table></div>` : empty("No AI calls yet", "", "brain"),
         { flush: true, sub: "click a row to see the exact gated prompt, system prompt and output",
-          actions: html`<select class="input" id="agent"><option value="">All agents</option>${org.list.filter((a) => a.kind === "llm").map((a) => html`<option value="${a.id}" ${agent === a.id ? "selected" : ""}>${a.name}</option>`)}</select>` })}</div>`, { animate });
+          actions: html`<select class="input" id="agent"><option value="">All agents</option>${org.list.filter((a) => a.kind === "llm").map((a) => html`<option value="${a.id}" ${agent === a.id ? "selected" : ""}>${a.name}</option>`)}</select>` })}${moreButton(p)}</div>`, { animate });
     ctx.el.querySelectorAll("[data-call]").forEach((r) => (r.onclick = () => openCall(r.dataset.call)));
-    ctx.el.querySelector("#agent").onchange = (e) => { agent = e.target.value; load(false); };
+    ctx.el.querySelector("#agent").onchange = (e) => { agent = e.target.value; p = pages(); load(false); };
+    bindMore(ctx.el, p, () => show(false));
   };
   await load(true);
   const refresh = debounce(() => load(false), 2500);

@@ -17,15 +17,83 @@ export function html(strings, ...vals) {
 }
 
 // ---------- API ----------
+// A 401 means the session ended (signed out, expired or revoked): reload to
+// the sign-in page.
+function signedOut(r) {
+  if (r.status === 401) location.reload();
+}
 export async function api(path) {
   const r = await fetch("/api" + path, { headers: { Accept: "application/json" } });
+  signedOut(r);
   const body = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(body.error || r.statusText);
   return body;
 }
 export async function post(path) {
   const r = await fetch("/api" + path, { method: "POST" });
+  signedOut(r);
   return r.json();
+}
+
+// ---------- pages of long lists ----------
+// The API returns long lists 50 rows at a time, newest first; a page is the
+// rows with ids below the last one shown.
+export const PAGE = 50;
+
+// pager keeps a paged list for a page: url(before) is the API path of the
+// page below an id (0: the newest). more() appends the next page;
+// refresh() reloads the newest page after a live change and keeps the
+// older pages already loaded beneath it.
+export function pager(url) {
+  const fetchPage = (before) => api(url(before));
+  const p = {
+    items: [],
+    done: false,
+    async first() {
+      p.items = await fetchPage(0);
+      p.done = p.items.length < PAGE;
+      return p.items;
+    },
+    async more() {
+      if (p.done || !p.items.length) return p.items;
+      const next = await fetchPage(p.items[p.items.length - 1].id);
+      p.items = p.items.concat(next);
+      p.done = next.length < PAGE;
+      return p.items;
+    },
+    async refresh() {
+      const top = await fetchPage(0);
+      if (top.length < PAGE || !p.items.length) {
+        p.items = top;
+        p.done = top.length < PAGE;
+        return p.items;
+      }
+      const floor = top[top.length - 1].id;
+      p.items = top.concat(p.items.filter((x) => x.id < floor));
+      return p.items;
+    },
+  };
+  return p;
+}
+
+// pageQuery adds limit and before to an API path's query string.
+export function pageQuery(path, before) {
+  return `${path}${path.includes("?") ? "&" : "?"}limit=${PAGE}${before ? `&before=${before}` : ""}`;
+}
+
+// moreButton is the "Load more" row under a paged list (nothing at its end).
+export function moreButton(p) {
+  return p.done ? "" : html`<div class="load-more"><button class="btn" data-more>${icon("plus")}<span>Load ${PAGE} more</span></button><span class="small muted">${p.items.length} shown</span></div>`;
+}
+
+// bindMore wires the "Load more" button: the next page, then render again.
+export function bindMore(root, p, render) {
+  const b = root.querySelector("[data-more]");
+  if (!b) return;
+  b.onclick = async () => {
+    b.disabled = true;
+    try { await p.more(); } finally { render(); }
+  };
 }
 
 // ---------- formatters ----------

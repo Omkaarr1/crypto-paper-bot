@@ -1,5 +1,5 @@
 import { html, api, icon, card, statusBadge, sideBadge, chainView, agentLink, avatar, agentName, inr, pct, price, dur, ago, dateTime, usd, empty, debounce,
-  titleCase, json, cls, modelLabel } from "../ui.js";
+  titleCase, json, cls, modelLabel, pager, pageQuery, moreButton, bindMore } from "../ui.js";
 import { openCall, openProposal, mathTable } from "./common.js";
 
 function list(cycles) {
@@ -97,11 +97,16 @@ function detail(d) {
 
 export async function render(ctx) {
   const id = ctx.params[0];
+  const cycles = pager((before) => pageQuery("/cycles", before));
+  const show = (animate) => {
+    ctx.set(html`${list(cycles.items)}${moreButton(cycles)}`, { animate });
+    ctx.el.querySelectorAll("[data-href]").forEach((r) => (r.onclick = () => (location.hash = r.dataset.href)));
+    bindMore(ctx.el, cycles, () => show(false));
+  };
   const load = async (animate) => {
     if (!id) {
-      const cycles = await api("/cycles?limit=200");
-      ctx.set(list(cycles), { animate });
-      ctx.el.querySelectorAll("[data-href]").forEach((r) => (r.onclick = () => (location.hash = r.dataset.href)));
+      await (cycles.items.length ? cycles.refresh() : cycles.first());
+      show(animate);
       return;
     }
     const d = await api(`/cycles/${id}`);

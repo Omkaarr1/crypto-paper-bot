@@ -1,8 +1,17 @@
 # Multi-agent crypto paper-trading firm.
+#
+# Production runs in Dokploy (project "Portfolio", https://portfolio.quwid.com),
+# which starts the image this file builds; its settings and secrets live in
+# that Dokploy service's Environment. On the server use this file only to
+# build the image, then press Deploy in Dokploy:
+#   docker compose build             # rebuild crypto-paper-firm:latest
+# Do not `up` it there while Dokploy runs the firm: two firms would trade one book.
+#
+# Elsewhere (a laptop):
 #   docker compose up -d --build     # build and start
 #   docker compose logs -f firm      # follow logs
-# Everything the firm records (SQLite database, evidence folders, agent
-# sandboxes) lives in ./data in this project folder.
+# The firm records to Neon Postgres when DATABASE_URL is set in .env (else
+# to SQLite in ./data); evidence folders and agent sandboxes live in ./data.
 services:
   firm:
     build: .
@@ -18,6 +27,17 @@ services:
     environment:
       DATA_DIR: /app/data
       ADDR: 0.0.0.0:8080
+      # Neon Postgres and Realtime, read from .env in this folder (never
+      # committed). Without DATABASE_URL the firm uses SQLite in ./data.
+      DATABASE_URL: ${DATABASE_URL:-}
+      NEON_REALTIME_URL: ${NEON_REALTIME_URL:-}
+      NEON_REALTIME_SECRET: ${NEON_REALTIME_SECRET:-}
+      # Dashboard sign-in through Neon Auth (also from .env); off without
+      # NEON_AUTH_BASE_URL.
+      NEON_AUTH_BASE_URL: ${NEON_AUTH_BASE_URL:-}
+      AUTH_ALLOWED_EMAILS: ${AUTH_ALLOWED_EMAILS:-}
+      AUTH_ORIGIN: ${AUTH_ORIGIN:-}
+      SESSION_SECRET: ${SESSION_SECRET:-}
     ports:
       # Dashboard on port 8080 on all interfaces. Set DASHBOARD_BIND=127.0.0.1 to keep it local-only.
       - "${DASHBOARD_BIND:-0.0.0.0}:${DASHBOARD_PORT:-8080}:8080"

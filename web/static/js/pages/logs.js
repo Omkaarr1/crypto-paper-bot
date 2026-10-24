@@ -1,4 +1,4 @@
-import { html, api, icon, card, agentLink, statusBadge, dateTime, empty, org, openDrawer, json, debounce } from "../ui.js";
+import { html, api, icon, card, agentLink, statusBadge, dateTime, empty, org, openDrawer, json, debounce, PAGE } from "../ui.js";
 import { openCall, evidenceLink } from "./common.js";
 
 const LEVELS = ["debug", "info", "success", "warn", "error"];
@@ -15,7 +15,7 @@ function row(e, isNew = false) {
 export async function render(ctx) {
   let events = [];
   const qs = (extra = {}) => {
-    const p = new URLSearchParams({ limit: "200", level: [...levels].join(","), ...extra });
+    const p = new URLSearchParams({ limit: String(PAGE), level: [...levels].join(","), ...extra });
     if (dept) p.set("dept", dept);
     if (agent) p.set("agent", agent);
     if (q) p.set("q", q);
@@ -34,7 +34,7 @@ export async function render(ctx) {
       </div></div>
       <div class="mt anim">${card(null, events.length ? html`<div class="table-wrap"><table class="t"><thead><tr><th>Time</th><th>Level</th><th>Kind</th><th>Agent</th><th>Message</th></tr></thead>
         <tbody id="rows">${events.map((e) => row(e))}</tbody></table></div>
-        <div class="center" style="padding:12px"><button class="btn sm" id="more">Load older</button></div>` : empty("No log entries match", "", "terminal"), { flush: true })}</div>`, { animate });
+        ${events.length >= PAGE ? html`<div class="center" style="padding:12px"><button class="btn sm" id="more">Load ${PAGE} older</button></div>` : ""}` : empty("No log entries match", "", "terminal"), { flush: true })}</div>`, { animate });
     bind();
   };
   const bind = () => {
@@ -48,6 +48,7 @@ export async function render(ctx) {
     el.querySelector("#more")?.addEventListener("click", async () => {
       const older = await api(`/events?${qs({ before: String(events[events.length - 1].id) })}`);
       events.push(...older);
+      if (older.length < PAGE) el.querySelector("#more")?.remove();
       el.querySelector("#rows").insertAdjacentHTML("beforeend", older.map((e) => String(row(e))).join(""));
       bindRows();
     });

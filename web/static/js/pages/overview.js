@@ -2,6 +2,9 @@ import { html, api, icon, kpi, card, inr, inr2, sinr, pct, cls, ago, dateTime, e
   stateDot, debounce, usd, price, dur, pctPlain } from "../ui.js";
 import { lineChart, bindCharts } from "../charts.js";
 import { openProposal } from "./common.js";
+import { livePnL } from "../livepnl.js";
+
+let live; // the pinned live P&L card
 
 let range = "1d";
 
@@ -91,6 +94,8 @@ function view(ov, eq, events) {
 }
 
 export async function render(ctx) {
+  live = livePnL();
+  ctx.pin(live.node);
   let ov, eq, events;
   const load = async (animate) => {
     [ov, eq, events] = await Promise.all([api("/overview"), api(`/equity?range=${range}`), api("/events?limit=30&level=info,success,warn,error")]);
@@ -124,4 +129,4 @@ export async function render(ctx) {
   const slow = setInterval(() => load(false), 60000);
   render.cleanup = () => { clearInterval(timer); clearInterval(slow); };
 }
-export function destroy() { render.cleanup?.(); }
+export function destroy() { render.cleanup?.(); live?.destroy(); }

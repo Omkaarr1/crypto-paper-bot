@@ -29,7 +29,7 @@ func main() {
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		log.Fatal(err)
 	}
-	st, err := openStore(cfg.DataDir)
+	st, err := openStore(cfg)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -60,6 +60,7 @@ func main() {
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
+	f.Wait() // the last ledger snapshot reaches the store before it closes
 }
 
 // healthcheck is used by the container HEALTHCHECK.
@@ -69,7 +70,7 @@ func healthcheck(addr string) int {
 		port = addr[i:]
 	}
 	c := &http.Client{Timeout: 4 * time.Second}
-	resp, err := c.Get("http://127.0.0.1" + port + "/api/config")
+	resp, err := c.Get("http://127.0.0.1" + port + "/healthz")
 	if err != nil || resp.StatusCode != http.StatusOK {
 		return 1
 	}

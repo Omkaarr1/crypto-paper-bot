@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sort"
 	"time"
 
 	"cryptofirm/internal/market"
@@ -15,7 +16,7 @@ import (
 func (f *Firm) monitor(ctx context.Context) {
 	tick := time.NewTicker(f.cfg.MonitorInterval)
 	defer tick.Stop()
-	lastEquity := time.Time{}
+	lastEquity, lastPrune := time.Time{}, time.Time{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -31,9 +32,14 @@ func (f *Firm) monitor(ctx context.Context) {
 		f.accrueFunding()
 		f.checkExits(ctx)
 		l := f.book()
+		f.recordTick(l)
 		if time.Since(lastEquity) >= time.Minute {
 			f.recordEquity(l)
 			lastEquity = time.Now()
+		}
+		if time.Since(lastPrune) >= time.Hour {
+			f.store.PruneLive(time.Now().Add(-24 * time.Hour))
+			lastPrune = time.Now()
 		}
 		f.mu.Lock()
 		f.status.MonitorAt = time.Now()
@@ -186,6 +192,29 @@ func (f *Firm) accrueFunding() {
 func (f *Firm) recordEquity(l *Ledger) {
 	f.store.AddEquity(model.EquityPoint{TS: time.Now(), Equity: round2(l.Equity()), Cash: round2(l.Cash), Invested: round2(l.invested() + l.deskValue()),
 		Realized: round2(l.RealizedINR), Unrealized: round2(l.unrealized())})
+}
+
+// recordTick stores the book as marked this pass, for the live P&L chart.
+func (f *Firm) recordTick(l *Ledger) {
+	eq := l.Equity()
+	t := model.Tick{TS: time.Now(), Equity: round2(eq), PnL: round2(eq - l.StartingCapital), Realized: round2(l.RealizedINR),
+		Unrealized: round2(l.unrealized()), Marks: []model.TickMark{}}
+	if l.DayStartEquity > 0 {
+		t.DayPnL = round2(eq - l.DayStartEquity)
+	}
+	add := func(book string, ps map[string]*model.Position) {
+		for _, p := range ps {
+			side := p.Side
+			if side == "" {
+				side = "long"
+			}
+			t.Marks = append(t.Marks, model.TickMark{Coin: p.Coin, Book: book, Side: side, Price: p.LastUSDT, PnL: round2(p.UnrealizedINR), PnLPct: round2(p.UnrealizedPct)})
+		}
+	}
+	add("committee", l.Positions)
+	add("desk", l.Desk)
+	sort.Slice(t.Marks, func(i, j int) bool { return math.Abs(t.Marks[i].PnL) > math.Abs(t.Marks[j].PnL) })
+	f.store.AddTick(t)
 }
 
 // reconcile rebuilds cash and positions from every recorded execution and

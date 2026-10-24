@@ -16,6 +16,19 @@ type Config struct {
 	DataDir            string  `json:"data_dir"`
 	StartingCapitalINR float64 `json:"starting_capital_inr"`
 
+	// Records go to Postgres (Neon) when DatabaseURL is set, else to SQLite in
+	// DataDir. The URL and the Realtime secret are never served to the dashboard.
+	DatabaseURL    string `json:"-"`
+	Database       string `json:"database"` // "postgres" or "sqlite"
+	RealtimeURL    string `json:"-"`        // Neon Realtime (Live SQL API) URL
+	RealtimeSecret string `json:"-"`
+	// Dashboard sign-in through Neon Auth, on when AuthBaseURL is set.
+	AuthBaseURL   string   `json:"-"` // NEON_AUTH_BASE_URL
+	AuthOrigin    string   `json:"-"` // AUTH_ORIGIN: the dashboard origin Neon Auth trusts
+	AuthAllowed   []string `json:"-"` // AUTH_ALLOWED_EMAILS
+	SessionSecret string   `json:"-"` // SESSION_SECRET: signs session cookies
+	Auth          bool     `json:"auth"`
+
 	Universe   []string `json:"universe"`
 	QuoteAsset string   `json:"quote_asset"`
 
@@ -116,6 +129,13 @@ func Load() Config {
 		FirmName:           str("FIRM_NAME", "Aurora Paper Capital"),
 		Addr:               str("ADDR", "127.0.0.1:8080"),
 		DataDir:            str("DATA_DIR", "data"),
+		DatabaseURL:        str("DATABASE_URL", ""),
+		RealtimeURL:        str("NEON_REALTIME_URL", ""),
+		RealtimeSecret:     str("NEON_REALTIME_SECRET", ""),
+		AuthBaseURL:        str("NEON_AUTH_BASE_URL", ""),
+		AuthOrigin:         str("AUTH_ORIGIN", "http://localhost:8080"),
+		AuthAllowed:        strings.Split(str("AUTH_ALLOWED_EMAILS", ""), ","),
+		SessionSecret:      str("SESSION_SECRET", ""),
 		StartingCapitalINR: num("STARTING_CAPITAL_INR", 100000),
 
 		Universe:   list("UNIVERSE", "BTC,ETH,SOL,NEAR,XRP,WLD,BNB,PEPE,SUI,UNI,ARB,DOGE,TRX,AVAX,LTC,AAVE,LINK,INJ,TIA,ADA,HBAR,FET,OP,FIL,DOT,GTC,STRK,ERA,ALT,PHA,ZRO,COMP,PUMP,BMT,ENA,ZEC,QNT,ONDO,TAO,TRUMP,HYPE"),
@@ -202,6 +222,11 @@ func Load() Config {
 	c.MonitorIntervalTxt = c.MonitorInterval.String()
 	c.StopCooldownText = c.StopCooldown.String()
 	c.OrderTTLText = c.OrderTTL.String()
+	c.Database = "sqlite"
+	if c.DatabaseURL != "" {
+		c.Database = "postgres"
+	}
+	c.Auth = c.AuthBaseURL != ""
 	return c
 }
 
