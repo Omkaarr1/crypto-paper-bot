@@ -35,13 +35,32 @@ func main() {
 	feeRate := flag.Float64("fee", 0.001, "fee per side as a fraction of notional")
 	slip := flag.Float64("slip", 5, "slippage per side in basis points")
 	now := flag.Bool("now", false, "print the Trend Desk's signals at the latest bar and exit")
+	since := flag.String("since", "", "load history from this date (YYYY-MM-DD) instead of -days")
+	from := flag.String("from", "", "start the test with fresh capital on this date (YYYY-MM-DD); earlier data only warms the indicators")
+	to := flag.String("to", "", "end the test on this date (YYYY-MM-DD)")
+	suite := flag.String("suite", "", `"btc" runs every registered strategy on Bitcoin's full history, scored per bull/bear swing`)
+	swing := flag.Float64("swing", 0.25, "suite: minimum swing (fraction) that starts a new bull or bear segment")
+	regimes := flag.Bool("regimes", false, "suite: print every swing and each strategy's return in it")
+	jsonOut := flag.String("json", "", "suite: also write the results as JSON to this file")
+	flag.BoolVar(&offline, "offline", false, "use cached candles however old (no network)")
 	flag.Parse()
 	if *cache == "" {
 		log.Fatal("-cache is required")
 	}
+	if *suite == "btc" {
+		runSuite(*cache, *only, *jsonOut, *swing, *regimes, *feeRate, *slip)
+		return
+	}
 	ctx := context.Background()
 	cl := market.NewClient("USDT")
 	start := time.Now().UTC().Truncate(time.Hour).Add(-time.Duration(*days) * 24 * time.Hour)
+	if *since != "" {
+		t, err := time.Parse("2006-01-02", *since)
+		if err != nil {
+			log.Fatal(err)
+		}
+		start = t
+	}
 	hist := map[string][]market.Candle{}
 	for _, c := range strings.Split(*coins, ",") {
 		cs, err := fetchHistory(ctx, cl, *cache, c, start)
@@ -52,12 +71,25 @@ func main() {
 		hist[c] = cs
 	}
 	d := align(hist)
-	t0 := *warm * 24
-	if t0 >= len(d.times) {
+	t0, tEnd := *warm*24, len(d.times)
+	at := func(day string) int {
+		t, err := time.Parse("2006-01-02", day)
+		if err != nil {
+			log.Fatal(err)
+		}
+		return int(t.Sub(d.times[0]) / time.Hour)
+	}
+	if *from != "" {
+		t0 = max(t0, at(*from))
+	}
+	if *to != "" {
+		tEnd = min(tEnd, at(*to)+24)
+	}
+	if t0 >= tEnd {
 		log.Fatal("not enough history")
 	}
-	fmt.Printf("%d coins, %d hours (%s → %s), test from %s\n\n", len(d.coins), len(d.times),
-		d.times[0].Format("2006-01-02"), d.times[len(d.times)-1].Format("2006-01-02"), d.times[t0].Format("2006-01-02"))
+	fmt.Printf("%d coins, %d hours (%s → %s), test %s → %s\n\n", len(d.coins), len(d.times),
+		d.times[0].Format("2006-01-02"), d.times[len(d.times)-1].Format("2006-01-02"), d.times[t0].Format("2006-01-02 15h"), d.times[tEnd-1].Format("2006-01-02 15h"))
 
 	featCache := map[[3]int]map[string]*feats{}
 	featsFor := func(fast, slow, long int) map[string]*feats {
@@ -138,7 +170,7 @@ func main() {
 		runs = append(runs, run{desk(fmt.Sprintf("DESK long+short %dd/%dd", fs[0]/24, fs[1]/24), deskSeries(d, q), q, true), 240, 720, 2400})
 	}
 	wins := []window{{name: "full test"}}
-	last := d.times[len(d.times)-1]
+	last := d.times[tEnd-1]
 	wins = append(wins, window{"last 90d", last.Add(-90 * 24 * time.Hour), last}, window{"last 30d", last.Add(-30 * 24 * time.Hour), last})
 	if *split != "" {
 		for _, w := range strings.Split(*split, ",") {
@@ -160,17 +192,17 @@ func main() {
 		f := featsFor(r.fast, r.slow, r.long)
 		s := newSim(d, f, 100000, t0)
 		s.feeRate, s.slipBps = *feeRate, *slip
-		for t := t0; t < len(d.times); t++ {
+		for t := t0; t < tEnd; t++ {
 			s.stepStops(t)
 			s.trail(t)
 			r.st.step(s, t)
 			s.mark(t)
 		}
 		for _, w := range wins {
-			a, b := t0, len(d.times)
+			a, b := t0, tEnd
 			if !w.from.IsZero() {
 				a = max(t0, int(w.from.Sub(d.times[0])/time.Hour))
-				b = min(len(d.times), int(w.to.Sub(d.times[0])/time.Hour)+1)
+				b = min(tEnd, int(w.to.Sub(d.times[0])/time.Hour)+1)
 			}
 			if b-a < 48 {
 				continue

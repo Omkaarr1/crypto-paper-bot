@@ -19,6 +19,12 @@ type dataset struct {
 	times []time.Time
 	coins []string
 	bars  map[string][]bar
+	// Perpetual funding per bar (fraction per 8h, NaN when no settlement
+	// that hour), keyed by the spot coin and by its perpetual (e.g. "BTC"
+	// and "BTCPERP"). Shorts receive a positive rate; perpetual longs pay it.
+	funding   map[string][]float64
+	fundStart map[string]int
+	perp      map[string]bool // coins that are perpetuals (their longs pay funding)
 }
 
 func align(hist map[string][]market.Candle) *dataset {
@@ -34,7 +40,7 @@ func align(hist map[string][]market.Candle) *dataset {
 			last = t
 		}
 	}
-	d := &dataset{bars: map[string][]bar{}}
+	d := &dataset{bars: map[string][]bar{}, funding: map[string][]float64{}, fundStart: map[string]int{}, perp: map[string]bool{}}
 	for t := first; !t.After(last); t = t.Add(time.Hour) {
 		d.times = append(d.times, t)
 	}
@@ -241,6 +247,7 @@ type sim struct {
 	slipBps  float64 // per side
 	fundHour float64 // short funding cost per hour as a fraction of notional
 	start    int
+	funded   float64 // net funding received (+) or paid (−)
 }
 
 func newSim(d *dataset, f map[string]*feats, capital float64, start int) *sim {
@@ -314,9 +321,58 @@ func (s *sim) stepStops(t int) {
 			s.close(p, t, b.C, "time")
 			continue
 		}
-		if p.side < 0 {
-			s.cash -= p.qty * b.C * s.fundHour
+		s.payFunding(p, t, b.C)
+	}
+}
+
+// payFunding settles perpetual funding for a position over bar t: the real
+// settled rate when the coin has a funding history (shorts receive a positive
+// rate, perpetual longs pay it, spot longs pay nothing), otherwise shorts pay
+// the 0.01%/8h baseline spread hourly.
+func (s *sim) payFunding(p *position, t int, px float64) {
+	fr := s.d.funding[p.coin]
+	if fr != nil && t >= s.d.fundStart[p.coin] {
+		rate := fr[t]
+		if math.IsNaN(rate) {
+			return
 		}
+		amt := p.qty * px * rate
+		switch {
+		case p.side < 0:
+			s.cash += amt
+			s.funded += amt
+		case s.d.perp[p.coin]:
+			s.cash -= amt
+			s.funded -= amt
+		}
+		return
+	}
+	if p.side < 0 {
+		s.cash -= p.qty * px * s.fundHour
+		s.funded -= p.qty * px * s.fundHour
+	}
+}
+
+// addFunding attaches a funding history to coins (the spot coin and its perp).
+func (d *dataset) addFunding(fs []fundingPoint, coins ...string) {
+	if len(fs) == 0 || len(d.times) == 0 {
+		return
+	}
+	arr := make([]float64, len(d.times))
+	for i := range arr {
+		arr[i] = math.NaN()
+	}
+	first := len(arr)
+	for _, f := range fs {
+		i := int(f.Time.Truncate(time.Hour).Sub(d.times[0]) / time.Hour)
+		if i >= 0 && i < len(arr) {
+			arr[i] = f.Rate
+			first = min(first, i)
+		}
+	}
+	for _, c := range coins {
+		d.funding[c] = arr
+		d.fundStart[c] = first
 	}
 }
 
@@ -324,10 +380,10 @@ func (s *sim) stepStops(t int) {
 func (s *sim) trail(t int) {
 	for _, p := range s.pos {
 		f := s.f[p.coin]
-		px := f.c[t]
-		if p.kATR <= 0 || f.atrD[t] <= 0 {
+		if f == nil || p.kATR <= 0 || f.atrD[t] <= 0 {
 			continue
 		}
+		px := f.c[t]
 		if p.side > 0 {
 			p.extreme = math.Max(p.extreme, px)
 			if st := p.extreme - p.kATR*f.atrD[t]; st > p.stop {
