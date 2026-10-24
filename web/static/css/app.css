@@ -519,3 +519,93 @@ pre.code.light { background: var(--surface-2); color: var(--text); border: 1px s
   .search .input { width: 100%; }
   .topbar-right .pill.hide-sm { display: none; }
 }
+
+/* ---------- live P&L (livepnl.js) ---------- */
+.live-pnl { margin-bottom: 18px; animation: fadeUp .5s var(--ease) both; }
+.live-pnl .card-h .actions { gap: 12px; }
+.lp-status { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.lp-top { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px 30px; }
+.lp-main { margin-right: 8px; }
+.lp-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; font-weight: 600; margin-bottom: 3px; }
+.lp-big { font-size: 34px; font-weight: 700; letter-spacing: -.02em; line-height: 1.1; border-radius: 8px; padding: 0 4px; margin-left: -4px; }
+.lp-stat b { font-size: 15px; font-weight: 650; }
+.lp-chart { position: relative; height: 230px; margin-top: 14px; color: var(--primary); }
+.lp-chart.up { color: var(--success); }
+.lp-chart.down { color: var(--danger); }
+.lp-chart svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.lp-chart path { transition: d .5s var(--ease); }
+.lp-overlay { position: absolute; inset: 0; cursor: crosshair; }
+.lp-y { position: absolute; right: 0; transform: translateY(-50%); font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.lp-x { position: absolute; bottom: 0; font-size: 10.5px; color: var(--muted); transform: translateX(-50%); white-space: nowrap; }
+.lp-x.start { transform: none; }
+.lp-x.end { transform: translateX(-100%); }
+.lp-dot { position: absolute; width: 10px; height: 10px; margin: -5px 0 0 -5px; border-radius: 50%; background: currentColor; border: 2px solid var(--surface); animation: lp-pulse 1.8s ease-out infinite; transition: left .5s var(--ease), top .5s var(--ease); }
+.lp-hover-x { position: absolute; top: 20px; bottom: 26px; width: 1px; background: var(--border-strong); opacity: 0; pointer-events: none; }
+.lp-tip { position: absolute; pointer-events: none; background: #0f172a; color: #fff; font-size: 12px; padding: 6px 9px; border-radius: 8px; transform: translate(-50%, calc(-100% - 12px)); white-space: nowrap; opacity: 0; transition: opacity .12s; z-index: 2; }
+.lp-tip .lp-tip-ch { opacity: .75; }
+.lp-empty { position: absolute; inset: 0; display: grid; place-items: center; }
+.lp-float { position: absolute; z-index: 3; transform: translate(-50%, -50%); font-weight: 700; font-size: 13px; padding: 2px 9px; border-radius: 99px; white-space: nowrap; pointer-events: none; font-variant-numeric: tabular-nums; box-shadow: var(--shadow-sm); animation: lp-rise 2.6s cubic-bezier(.2, .7, .2, 1) forwards; }
+.lp-float.up { color: var(--success); background: var(--success-soft); }
+.lp-float.down { color: var(--danger); background: var(--danger-soft); animation-name: lp-sink; }
+.lp-float.sm { font-size: 11px; padding: 1px 7px; }
+.lp-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.lp-chip { position: relative; display: inline-flex; gap: 8px; align-items: baseline; padding: 6px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); font-size: 12.5px; }
+.lp-side { font-size: 10px; font-weight: 700; padding: 0 5px; border-radius: 5px; background: var(--surface-3); }
+.flash-up { animation: lp-flash-up 1.4s ease; }
+.flash-down { animation: lp-flash-down 1.4s ease; }
+@keyframes lp-rise {
+  0% { opacity: 0; transform: translate(-50%, -50%) scale(.75); }
+  12% { opacity: 1; transform: translate(-50%, -110%) scale(1); }
+  100% { opacity: 0; transform: translate(-50%, -330%); }
+}
+@keyframes lp-sink {
+  0% { opacity: 0; transform: translate(-50%, -50%) scale(.75); }
+  12% { opacity: 1; transform: translate(-50%, 10%) scale(1); }
+  100% { opacity: 0; transform: translate(-50%, 230%); }
+}
+@keyframes lp-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 45%, transparent); }
+  100% { box-shadow: 0 0 0 14px transparent; }
+}
+@keyframes lp-flash-up { 0% { background: var(--success-soft); } 100% { background: transparent; } }
+@keyframes lp-flash-down { 0% { background: var(--danger-soft); } 100% { background: transparent; } }
+.lp-chip.flash-up { animation-name: lp-chip-up; }
+.lp-chip.flash-down { animation-name: lp-chip-down; }
+@keyframes lp-chip-up { 0% { background: var(--success-soft); border-color: var(--success); } 100% { background: var(--surface-2); border-color: var(--border); } }
+@keyframes lp-chip-down { 0% { background: var(--danger-soft); border-color: var(--danger); } 100% { background: var(--surface-2); border-color: var(--border); } }
+@media (max-width: 860px) {
+  .live-pnl .card-h { flex-wrap: wrap; }
+  .lp-big { font-size: 28px; }
+  .lp-chart { height: 190px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lp-float { animation-duration: .01s; }
+  .lp-dot { animation: none; }
+}
+
+/* ---------- sign-in (login.js) ---------- */
+[hidden] { display: none !important; }
+.login { min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; }
+.login-card { width: min(380px, 100%); padding: 36px 32px 28px; text-align: center; animation: fadeUp .5s var(--ease) both; }
+.login-mark { width: 48px; height: 48px; margin: 0 auto 16px; border-radius: 14px; display: grid; place-items: center; color: #fff;
+  background: linear-gradient(135deg, var(--primary), #7c3aed); box-shadow: 0 8px 20px rgba(79, 70, 229, .3); }
+.login-mark svg { width: 24px; height: 24px; }
+.login-card h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -.01em; }
+.login-card > p { margin: 6px 0 24px; font-size: 13.5px; }
+.btn.google { width: 100%; height: 46px; justify-content: center; gap: 12px; font-size: 14.5px; font-weight: 600; background: var(--surface);
+  border: 1px solid var(--border-strong); box-shadow: var(--shadow-sm); text-decoration: none; color: var(--text); }
+.btn.google:hover { background: var(--surface-2); border-color: #b8bfd0; }
+.btn.google svg { width: 20px; height: 20px; }
+.btn.google.busy { opacity: .6; pointer-events: none; }
+.login-error { margin: 0 0 14px; padding: 9px 12px; border-radius: 10px; font-size: 13px; color: var(--danger); background: var(--danger-soft); text-align: left; }
+.login-link { margin-top: 18px; padding: 4px; border: 0; background: none; color: var(--text-2); font: inherit; font-size: 12.5px; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+.login-link:hover { color: var(--text); }
+.login-form { display: flex; flex-direction: column; gap: 10px; margin-top: 18px; text-align: left; }
+.login-form .input { width: 100%; box-sizing: border-box; height: 42px; }
+.login-form .input.code { font-size: 22px; letter-spacing: .5em; text-align: center; font-variant-numeric: tabular-nums; }
+.login-form .btn { justify-content: center; height: 42px; }
+.login-form .login-link { margin-top: 0; align-self: center; }
+.login-note { margin-top: 22px; }
+
+/* ---------- paged lists (ui.js pager) ---------- */
+.load-more { display: flex; align-items: center; justify-content: center; gap: 12px; padding: 14px; }

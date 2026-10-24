@@ -11,9 +11,11 @@ import (
 	"strings"
 	"time"
 
+	"cryptofirm/internal/auth"
 	"cryptofirm/internal/events"
 	"cryptofirm/internal/firm"
 	"cryptofirm/internal/model"
+	"cryptofirm/internal/realtime"
 	"cryptofirm/internal/store"
 )
 
@@ -22,10 +24,16 @@ type Server struct {
 	st     *store.Store
 	bus    *events.Bus
 	static fs.FS
+	sealer *realtime.Sealer // nil when Neon Realtime is off
+	auth   *auth.Auth       // nil when sign-in is off
 }
 
 func New(f *firm.Firm, st *store.Store, bus *events.Bus, static fs.FS) *Server {
-	return &Server{f: f, st: st, bus: bus, static: static}
+	s := &Server{f: f, st: st, bus: bus, static: static}
+	s.sealer = s.newSealer()
+	cfg := f.Config()
+	s.auth = auth.New(auth.Config{Name: cfg.FirmName, BaseURL: cfg.AuthBaseURL, Origin: cfg.AuthOrigin, Allowed: cfg.AuthAllowed, Secret: []byte(cfg.SessionSecret)})
+	return s
 }
 
 func (s *Server) Handler() http.Handler {
@@ -39,42 +47,67 @@ func (s *Server) Handler() http.Handler {
 		}
 		return nil, notFound
 	}))
-	mux.HandleFunc("GET /api/cycles", s.json(func(r *http.Request) (any, error) { return s.st.ListCycleSummaries(qi(r, "limit")) }))
+	mux.HandleFunc("GET /api/cycles", s.json(func(r *http.Request) (any, error) { return s.st.PageCycleSummaries(page(r)) }))
 	mux.HandleFunc("GET /api/cycles/{id}", s.json(s.cycleDetail))
-	mux.HandleFunc("GET /api/forecasts", s.json(func(r *http.Request) (any, error) { return s.st.ListForecasts(qi64(r, "cycle"), qi(r, "limit")) }))
+	mux.HandleFunc("GET /api/forecasts", s.json(func(r *http.Request) (any, error) {
+		if c := qi64(r, "cycle"); c > 0 {
+			return s.st.ListForecasts(c, 0)
+		}
+		return s.st.PageForecasts(page(r))
+	}))
 	mux.HandleFunc("GET /api/forecasts/{id}", s.json(s.forecastDetail))
 	mux.HandleFunc("GET /api/calibration", s.json(func(r *http.Request) (any, error) { return s.f.CalibrationView(), nil }))
 	mux.HandleFunc("GET /api/learning", s.json(func(r *http.Request) (any, error) { return s.f.LearningView(), nil }))
 	mux.HandleFunc("GET /api/officers", s.json(func(r *http.Request) (any, error) { return s.f.OfficersView(), nil }))
 	mux.HandleFunc("GET /api/proposals", s.json(func(r *http.Request) (any, error) {
-		return s.st.ListProposals(qi64(r, "cycle"), r.URL.Query().Get("status"), qi(r, "limit"))
+		if c := qi64(r, "cycle"); c > 0 {
+			return s.st.ListProposals(c, "", 0)
+		}
+		return s.st.PageProposals(r.URL.Query().Get("status"), page(r))
 	}))
+	mux.HandleFunc("GET /api/proposals/counts", s.json(func(r *http.Request) (any, error) { return s.st.ProposalCounts() }))
+	mux.HandleFunc("GET /api/proposals/{id}", s.json(func(r *http.Request) (any, error) { return s.st.GetProposal(pathID(r)) }))
 	mux.HandleFunc("GET /api/lifecycle/{id}", s.json(func(r *http.Request) (any, error) { return s.f.Lifecycle(pathID(r)) }))
 	mux.HandleFunc("GET /api/portfolio", s.json(func(r *http.Request) (any, error) { return s.f.PortfolioView(), nil }))
+	mux.HandleFunc("GET /api/live", s.json(s.live))
+	mux.HandleFunc("GET /api/ticks", s.json(func(r *http.Request) (any, error) {
+		min, _ := strconv.Atoi(r.URL.Query().Get("minutes"))
+		if min <= 0 || min > 24*60 {
+			min = 60
+		}
+		return s.st.ListTicks(time.Now().Add(-time.Duration(min) * time.Minute))
+	}))
 	mux.HandleFunc("GET /api/desk", s.json(func(r *http.Request) (any, error) { return s.f.DeskView(), nil }))
-	mux.HandleFunc("GET /api/orders", s.json(func(r *http.Request) (any, error) { return s.st.ListOrders(qi64(r, "cycle"), qi(r, "limit")) }))
-	mux.HandleFunc("GET /api/trades", s.json(func(r *http.Request) (any, error) { return s.st.ListTrades(qi(r, "limit")) }))
+	mux.HandleFunc("GET /api/orders", s.json(func(r *http.Request) (any, error) {
+		if c := qi64(r, "cycle"); c > 0 {
+			return s.st.ListOrders(c, 0)
+		}
+		return s.st.PageOrders(page(r))
+	}))
+	mux.HandleFunc("GET /api/trades", s.json(func(r *http.Request) (any, error) { return s.st.PageTrades(page(r)) }))
+	mux.HandleFunc("GET /api/orders/totals", s.json(func(r *http.Request) (any, error) { return s.st.OrderTotals() }))
+	mux.HandleFunc("GET /api/trades/totals", s.json(func(r *http.Request) (any, error) { return s.st.TradeTotals() }))
 	mux.HandleFunc("GET /api/equity", s.json(s.equity))
 	mux.HandleFunc("GET /api/market", s.json(func(r *http.Request) (any, error) { return s.f.MarketView(), nil }))
 	mux.HandleFunc("GET /api/events", s.json(func(r *http.Request) (any, error) {
 		q := r.URL.Query()
 		return s.st.ListEvents(store.EventFilter{Level: q.Get("level"), Kind: q.Get("kind"), Dept: q.Get("dept"), AgentID: q.Get("agent"),
-			CycleID: qi64(r, "cycle"), Query: q.Get("q"), Before: qi64(r, "before"), Limit: qi(r, "limit")})
+			CycleID: qi64(r, "cycle"), Query: q.Get("q"), Before: qi64(r, "before"), Limit: page(r).Limit})
 	}))
 	mux.HandleFunc("GET /api/llm-calls", s.json(func(r *http.Request) (any, error) {
 		q := r.URL.Query()
-		return s.st.ListLLMCalls(store.LLMFilter{AgentID: q.Get("agent"), CycleID: qi64(r, "cycle"), Model: q.Get("model"), Before: qi64(r, "before"), Limit: qi(r, "limit")})
+		return s.st.ListLLMCalls(store.LLMFilter{AgentID: q.Get("agent"), CycleID: qi64(r, "cycle"), Model: q.Get("model"), Before: qi64(r, "before"), Limit: page(r).Limit})
 	}))
 	mux.HandleFunc("GET /api/llm-calls/{id}", s.json(func(r *http.Request) (any, error) { return s.st.GetLLMCall(pathID(r)) }))
-	mux.HandleFunc("GET /api/reports", s.json(func(r *http.Request) (any, error) { return s.st.ListReports(r.URL.Query().Get("kind"), qi(r, "limit")) }))
+	mux.HandleFunc("GET /api/reports", s.json(func(r *http.Request) (any, error) { return s.st.PageReports(r.URL.Query().Get("kind"), page(r)) }))
 	mux.HandleFunc("GET /api/reports/{id}", s.json(func(r *http.Request) (any, error) { return s.st.GetReport(pathID(r)) }))
 	mux.HandleFunc("GET /api/memos", s.json(func(r *http.Request) (any, error) {
 		q := r.URL.Query()
-		return s.f.Comms(store.MemoFilter{Agent: q.Get("agent"), To: q.Get("to"), Kind: q.Get("kind"), CycleID: qi64(r, "cycle"), Before: qi64(r, "before"), Limit: qi(r, "limit")}), nil
+		return s.f.Comms(store.MemoFilter{Agent: q.Get("agent"), To: q.Get("to"), Kind: q.Get("kind"), CycleID: qi64(r, "cycle"), Before: qi64(r, "before"), Limit: page(r).Limit}), nil
 	}))
 	mux.HandleFunc("GET /api/tasks", s.json(func(r *http.Request) (any, error) {
 		q := r.URL.Query()
-		return s.st.ListTasks(q.Get("agent"), q.Get("status"), qi64(r, "cycle"), qi(r, "limit"))
+		return s.st.PageTasks(q.Get("agent"), q.Get("status"), qi64(r, "cycle"), page(r))
 	}))
 	mux.HandleFunc("GET /api/access", s.json(func(r *http.Request) (any, error) { return s.f.AccessView(), nil }))
 	mux.HandleFunc("GET /api/evidence/list", s.json(func(r *http.Request) (any, error) {
@@ -114,7 +147,22 @@ func (s *Server) Handler() http.Handler {
 	}))
 	mux.HandleFunc("GET /api/stream", s.stream)
 	mux.Handle("/", s.spa())
-	return logRequests(mux)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
+	if s.auth == nil {
+		mux.HandleFunc("GET /api/auth/status", s.json(func(r *http.Request) (any, error) { return map[string]any{"enabled": false}, nil }))
+		return logRequests(gzipped(mux))
+	}
+	// Signed in or not, the page and the sign-in API load; every other API
+	// call (data, the event stream, Realtime sealing, controls) needs a session.
+	s.auth.Routes(mux)
+	protected := s.auth.Require(mux)
+	return logRequests(gzipped(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") && !strings.HasPrefix(r.URL.Path, "/api/auth/") {
+			protected.ServeHTTP(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})))
 }
 
 type httpErr struct {
@@ -131,6 +179,20 @@ func forbidden(err error) error {
 		return httpErr{403, err.Error()}
 	}
 	return httpErr{400, err.Error()}
+}
+
+// pageSize is the dashboard's page: 50 rows, never more. Lists filtered to
+// one cycle come whole (a cycle bounds them).
+const pageSize = 50
+
+// page reads a list request's page: limit (at most pageSize) and before,
+// the id the page starts below.
+func page(r *http.Request) store.Page {
+	n := qi(r, "limit")
+	if n <= 0 || n > pageSize {
+		n = pageSize
+	}
+	return store.Page{Before: qi64(r, "before"), Limit: n}
 }
 
 func (s *Server) json(fn func(r *http.Request) (any, error)) http.HandlerFunc {

@@ -1,5 +1,8 @@
 import { html, api, kpi, card, inr, inr2, sinr, pct, pctPlain, cls, price, ago, empty, debounce, qty, statusBadge } from "../ui.js";
 import { donut } from "../charts.js";
+import { livePnL } from "../livepnl.js";
+
+let live; // the pinned live P&L card
 
 const PALETTE = ["#4f46e5", "#0ea5e9", "#10b981", "#f59e0b", "#ec4899", "#8b5cf6", "#14b8a6", "#f97316", "#64748b"];
 
@@ -102,8 +105,11 @@ function view(pf) {
 }
 
 export async function render(ctx) {
+  live = livePnL();
+  ctx.pin(live.node);
   const load = async (animate) => ctx.set(view(await api("/portfolio")), { animate });
   await load(true);
   const refresh = debounce(() => load(false), 1500);
   ctx.on((m) => { if (m.type === "portfolio" || m.type === "trade") refresh(); });
 }
+export function destroy() { live?.destroy(); }

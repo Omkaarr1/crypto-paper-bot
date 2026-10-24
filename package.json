@@ -1,0 +1,16 @@
+{
+  "name": "crypto-paper-firm",
+  "private": true,
+  "scripts": {
+    "build:web": "esbuild web/realtime.entry.js --bundle --format=esm --minify --target=es2022 --legal-comments=eof --banner:js=\"/* @neon/realtime 0.1.2 browser client (Apache-2.0, https://github.com/neondatabase/neon-pkgs) with base64-js and postgres-array (MIT). Bundled by npm run build:web. */\" --outfile=web/static/js/vendor/neon-realtime.js",
+    "build": "npm run build:web && go vet ./... && go build -o bin/firm ./cmd/firm && go build -o bin/migrate ./cmd/migrate"
+  },
+  "dependencies": {
+    "@neon/config": "^1.9.3",
+    "@neon/env": "^1.6.4"
+  },
+  "devDependencies": {
+    "@neon/realtime": "0.1.2",
+    "esbuild": "0.28.2"
+  }
+}

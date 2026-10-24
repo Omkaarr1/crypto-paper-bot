@@ -547,10 +547,6 @@ func (f *Firm) fill(r execRequest, book market.Book, rate float64) (*model.Order
 	return o, trade, nil
 }
 
-func (f *Firm) saveLedgerLocked() {
-	f.store.SetState("ledger", f.ledger)
-}
-
 // book returns a consistent copy of the ledger.
 func (f *Firm) book() *Ledger {
 	f.ledgerMu.Lock()

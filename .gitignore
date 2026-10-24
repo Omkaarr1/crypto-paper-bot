@@ -7,3 +7,5 @@ bin/
 *.db
 *.db-wal
 *.db-shm
+.neon
+node_modules/

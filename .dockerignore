@@ -5,3 +5,5 @@ firm.env
 *.md
 .git
 tools/
+node_modules
+.neon

@@ -120,7 +120,7 @@ func (f *Firm) proposalX(p *model.Proposal) []float64 {
 		}
 	}
 	regime := ""
-	if c, err := f.store.GetCycle(p.CycleID); err == nil {
+	if c, err := f.store.GetCycleSummary(p.CycleID); err == nil {
 		regime = c.Regime
 	}
 	z, vol := 0.0, 4.0
@@ -172,6 +172,21 @@ func (f *Firm) episodes() []episode {
 			e.ClosedAt, e.Exit = t.ClosedAt, t.ExitReason
 		}
 	}
+	// Load the proposals, then their forecasts and cycles, in three queries
+	// rather than three per episode.
+	pids := make([]int64, 0, len(byProp))
+	for pid := range byProp {
+		pids = append(pids, pid)
+	}
+	f.store.Prefetch("proposals", pids)
+	var fids, cids []int64
+	for _, pid := range pids {
+		if p, err := f.store.GetProposal(pid); err == nil {
+			fids, cids = append(fids, p.ForecastID), append(cids, p.CycleID)
+		}
+	}
+	f.store.Prefetch("forecasts", fids)
+	f.store.Prefetch("cycles", cids)
 	var out []episode
 	for pid, e := range byProp {
 		p, err := f.store.GetProposal(pid)

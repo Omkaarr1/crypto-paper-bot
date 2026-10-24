@@ -1,5 +1,5 @@
 import { html, api, icon, card, avatar, agentLink, agentName, statusBadge, sideBadge, chainView, checksList, inr, inr2, sinr, pct, price, qty, dur,
-  dateTime, ago, empty, debounce, titleCase, cls, org } from "../ui.js";
+  dateTime, ago, empty, debounce, titleCase, cls, org, pager, pageQuery, moreButton, bindMore } from "../ui.js";
 import { evidenceLink } from "./common.js";
 
 const STEPS = [
@@ -252,10 +252,16 @@ function list(props) {
 
 export async function render(ctx) {
   const id = ctx.params[0];
+  const props = pager((before) => pageQuery("/proposals", before));
+  const show = (animate) => {
+    ctx.set(html`${list(props.items)}${moreButton(props)}`, { animate });
+    ctx.el.querySelectorAll("[data-href]").forEach((r) => (r.onclick = () => (location.hash = r.dataset.href)));
+    bindMore(ctx.el, props, () => show(false));
+  };
   const load = async (animate) => {
     if (!id) {
-      ctx.set(list(await api("/proposals?limit=300")), { animate });
-      ctx.el.querySelectorAll("[data-href]").forEach((r) => (r.onclick = () => (location.hash = r.dataset.href)));
+      await (props.items.length ? props.refresh() : props.first());
+      show(animate);
       return;
     }
     const d = await api(`/lifecycle/${id}`);

@@ -59,6 +59,7 @@ type Firm struct {
 
 	ledgerMu sync.Mutex
 	ledger   *Ledger
+	ledgerW  *ledgerWriter // nil until Start
 
 	mu          sync.RWMutex
 	status      Status
@@ -130,6 +131,7 @@ func (f *Firm) Evidence() *Evidence   { return f.ev }
 // review worker. It returns immediately.
 func (f *Firm) Start(ctx context.Context) {
 	os.MkdirAll(filepath.Join(f.cfg.DataDir, "sandbox"), 0o755)
+	f.startLedgerWriter(ctx)
 	f.log("info", "system", "ceo", 0, fmt.Sprintf("%s opened for business with %d agents in %d departments (AI mode: %s, model: %s, effort: %s)",
 		f.cfg.FirmName, len(f.org.Agents), len(f.org.Departments), f.cfg.LLMMode, f.cfg.ModelDefault, f.cfg.Effort), nil)
 	f.memo(0, "ceo", "all", "bulletin", "Firm online", fmt.Sprintf("%s is online. Book equity ₹%.0f. Cycles every %s.", f.cfg.FirmName, f.book().Equity(), f.cfg.CycleInterval), "", "")

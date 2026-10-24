@@ -50,6 +50,12 @@ func (f *Firm) approverRecords(eps []episode) []approverRecord {
 	sumR, sumRet := map[string]float64{}, map[string]float64{}
 	fee := 2 * f.cfg.FeeRate * 100
 	props, _ := f.store.ListProposals(0, "", 1000)
+	// One query for the forecasts the rejections below look up.
+	var fids []int64
+	for _, p := range props {
+		fids = append(fids, p.ForecastID)
+	}
+	f.store.Prefetch("forecasts", fids)
 	for _, p := range props {
 		if p.Action != "BUY" {
 			continue
@@ -220,7 +226,7 @@ func (f *Firm) decisionFacts(p *model.Proposal) map[string]any {
 	if p.Sizing != nil {
 		d["sizing_binding"] = p.Sizing.Binding
 	}
-	if c, err := f.store.GetCycle(p.CycleID); err == nil {
+	if c, err := f.store.GetCycleSummary(p.CycleID); err == nil {
 		d["regime"] = c.Regime
 	}
 	if p.ForecastID > 0 {
@@ -281,6 +287,26 @@ func (f *Firm) forensics(ctx context.Context, eps []episode) map[string]any {
 			wins++
 		}
 	}
+	// Load the case file's proposals, trades, cycles and forecasts in a few
+	// queries rather than a few per position.
+	var pids, tids []int64
+	for _, e := range picked {
+		pids = append(pids, e.ProposalID)
+		tids = append(tids, e.TradeIDs...)
+	}
+	for _, pos := range f.book().sortedPositions() {
+		pids = append(pids, pos.ProposalID)
+	}
+	f.store.Prefetch("proposals", pids)
+	f.store.Prefetch("trades", tids)
+	var cids, fids []int64
+	for _, id := range pids {
+		if p, err := f.store.GetProposal(id); err == nil {
+			cids, fids = append(cids, p.CycleID), append(fids, p.ForecastID)
+		}
+	}
+	f.store.Prefetch("cycles", cids)
+	f.store.Prefetch("forecasts", fids)
 	var closed []map[string]any
 	for _, e := range picked {
 		p, err := f.store.GetProposal(e.ProposalID)

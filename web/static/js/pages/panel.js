@@ -1,4 +1,4 @@
-import { html, api, icon, card, avatar, agentLink, agentName, statusBadge, sideBadge, chainView, checksList, price, pct, dateTime, ago, empty, debounce, titleCase, kpi } from "../ui.js";
+import { html, api, icon, card, avatar, agentLink, agentName, statusBadge, sideBadge, chainView, checksList, price, pct, dateTime, ago, empty, debounce, titleCase, kpi, pager, pageQuery, moreButton, bindMore } from "../ui.js";
 import { openProposal } from "./common.js";
 
 const REC = { buy: "approve", watch: "hold", avoid: "reject", hold: "hold", exit: "reject" };
@@ -80,12 +80,17 @@ function detail(d) {
 
 export async function render(ctx) {
   const id = ctx.params[0];
-  let d;
+  let d, cv;
+  const fcs = pager((before) => pageQuery("/forecasts", before));
+  const show = (animate) => {
+    ctx.set(html`${list(fcs.items, cv)}${moreButton(fcs)}`, { animate });
+    ctx.el.querySelectorAll("[data-href]").forEach((r) => (r.onclick = () => (location.hash = r.dataset.href)));
+    bindMore(ctx.el, fcs, () => show(false));
+  };
   const load = async (animate) => {
     if (!id) {
-      const [fcs, cv] = await Promise.all([api("/forecasts?limit=300"), api("/calibration")]);
-      ctx.set(list(fcs, cv), { animate });
-      ctx.el.querySelectorAll("[data-href]").forEach((r) => (r.onclick = () => (location.hash = r.dataset.href)));
+      [, cv] = await Promise.all([fcs.items.length ? fcs.refresh() : fcs.first(), api("/calibration")]);
+      show(animate);
       return;
     }
     d = await api(`/forecasts/${id}`);
