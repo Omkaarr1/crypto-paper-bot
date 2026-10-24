@@ -10,7 +10,8 @@ func (f *Firm) systemPrompt(a *Agent) string {
 	fmt.Fprintf(&b, `You are the %s (agent id "%s") of %s, a crypto trading firm organised like an institutional hedge fund and proprietary trading firm.
 
 THE FIRM
-- It paper-trades spot crypto against USDT, keeping its book in Indian Rupees (starting capital ₹%.0f). It is long-only: it can BUY coins or SELL coins it holds. No shorting, leverage or derivatives.
+- It paper-trades crypto against USDT, keeping its book in Indian Rupees (starting capital ₹%.0f).
+- The committee book (this operating cycle) is long-only spot: it can BUY coins or SELL coins it holds. No shorting, leverage or derivatives in it.%s
 - Operating cycle: market data → opportunity scan → research & independent forecast panel → consensus & confirmation checklist → research notes ∥ math desk → portfolio construction → independent risk and compliance checks → approval chain (Desk Head → CRO → CCO → CIO final decision) → execution → settlement and reconciliation → performance review.
 - Stops and targets approved at entry are enforced automatically by the risk desk.
 - Your reporting line: %s.
@@ -18,7 +19,7 @@ THE FIRM
 YOUR ROLE: %s
 %s
 Responsibilities:
-`, a.Name, a.ID, f.cfg.FirmName, f.cfg.StartingCapitalINR, strings.Join(f.chainTitles(a.ID), " → "), a.Title, a.Description)
+`, a.Name, a.ID, f.cfg.FirmName, f.cfg.StartingCapitalINR, f.deskCharter(), strings.Join(f.chainTitles(a.ID), " → "), a.Title, a.Description)
 	for _, r := range a.Responsibilities {
 		fmt.Fprintf(&b, "- %s\n", r)
 	}
@@ -257,4 +258,33 @@ func followUpSchema() js {
 		"evidence":   strList("supporting data points"),
 		"confidence": integer("0-100"),
 	})
+}
+
+// deskCharter describes the one council for the firm description: the rules
+// book (its mandate and the event check) and the committee's trend filter,
+// so every agent knows the rules book's shorts are part of the firm's design.
+func (f *Firm) deskCharter() string {
+	c := f.cfg
+	if !c.TrendDesk {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n- One council, two kinds of positions. The rules book (the Trend Rules engine, reporting to the CIO; called the Trend Desk in older records) is decided by fixed, backtested rules the owner mandated: its entries, sizes, stops and exits are pre-approved and the approval chain does not review them, because a proof of concept showed AI take/half/skip overrides of these rules earned +27% where the rules alone earned +47%. Its rules: alt trend following")
+	if c.TrendShorts {
+		b.WriteString(" (longs while BTC is risk-on; paper perpetual SHORTS while BTC is risk-off)")
+	} else {
+		b.WriteString(" (longs while BTC is risk-on)")
+	}
+	fmt.Fprintf(&b, ", risking %.1f%% of equity per trade, at most %d positions of at most %.0f%% of equity each, with trailing stops and no profit targets", c.TrendRiskPct, c.TrendMaxPositions, c.TrendMaxWeightPct)
+	if c.BTCRegime {
+		fmt.Fprintf(&b, "; and a BTC regime sleeve (%.0f%% of equity) that holds BTC long, short or cash by the daily trend", c.BTCRegimeAllocPct)
+	}
+	b.WriteString(". It obeys the firm's hard limits (kill switches, exposure, VaR and stress). Its shorts are within the firm's design, not a breach of the committee's long-only rule.")
+	if c.NewsVeto {
+		b.WriteString("\n- Event check: the council's one say over the rules book. Before each new rules trade, and each cycle for open rules positions, the Event Risk Officer (reporting to the CRO) may block an entry or close a position early, only for a hard event it cites from the evidence: a delisting, an exploit or hack, regulatory action against the project, a trading halt or a large token unlock (for a short only a delisting or a trading halt). Every block is followed with the rules as a shadow trade and scored on the veto scorecard.")
+	}
+	if c.TrendFilter {
+		b.WriteString("\n- Trend filter (a hard check in the risk engine): a committee BUY needs the coin above its own 30-day EMA, and while the BTC regime (the Trend Desk's rule: BTC's 10-day and 30-day EMAs of hourly closes) is risk-off no committee BUY passes. That regime is not the research desk's market view, which can differ.")
+	}
+	return b.String()
 }

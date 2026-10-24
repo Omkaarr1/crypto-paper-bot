@@ -541,7 +541,7 @@ func (f *Firm) fill(r execRequest, book market.Book, rate float64) (*model.Order
 	}
 	if trade != nil {
 		trade.OrderID = o.ID
-		f.store.CreateTrade(trade)
+		f.storeErr(fmt.Sprintf("the %s trade record (order #%d)", trade.Coin, o.ID), f.store.CreateTrade(trade))
 	}
 	f.saveLedgerLocked()
 	return o, trade, nil

@@ -16,6 +16,7 @@ import (
 // only); the writer stores the latest one and skips any it never got to.
 type ledgerWriter struct {
 	st     *store.Store
+	onErr  func(error)
 	mu     sync.Mutex
 	next   []byte
 	closed bool
@@ -24,7 +25,7 @@ type ledgerWriter struct {
 }
 
 func (f *Firm) startLedgerWriter(ctx context.Context) {
-	w := &ledgerWriter{st: f.store, wake: make(chan struct{}, 1), done: make(chan struct{})}
+	w := &ledgerWriter{st: f.store, onErr: func(err error) { f.storeErr("the ledger", err) }, wake: make(chan struct{}, 1), done: make(chan struct{})}
 	f.ledgerMu.Lock()
 	f.ledgerW = w
 	f.ledgerMu.Unlock()
@@ -47,7 +48,7 @@ func (w *ledgerWriter) put(b []byte) {
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
-		w.st.SetStateJSON("ledger", b)
+		w.save(b)
 		return
 	}
 	w.next = b
@@ -63,9 +64,35 @@ func (w *ledgerWriter) flush(last bool) {
 	b := w.next
 	w.next, w.closed = nil, last
 	w.mu.Unlock()
-	if b != nil {
-		w.st.SetStateJSON("ledger", b)
+	if b == nil {
+		return
 	}
+	if err := w.save(b); err != nil && !last {
+		// Keep the snapshot unless a newer one arrived, and try again shortly.
+		w.mu.Lock()
+		if w.next == nil {
+			w.next = b
+		}
+		w.mu.Unlock()
+		time.AfterFunc(5*time.Second, func() {
+			select {
+			case w.wake <- struct{}{}:
+			default:
+			}
+		})
+	}
+}
+
+// save stores a snapshot (once more on failure) and reports an error.
+func (w *ledgerWriter) save(b []byte) error {
+	err := w.st.SetStateJSON("ledger", b)
+	if err != nil {
+		err = w.st.SetStateJSON("ledger", b)
+	}
+	if err != nil && w.onErr != nil {
+		w.onErr(err)
+	}
+	return err
 }
 
 // saveLedgerLocked saves the ledger; the caller holds ledgerMu. Before Start

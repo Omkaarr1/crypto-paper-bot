@@ -39,6 +39,9 @@ func OpenTestPostgres(t *testing.T) *Store {
 	if base == "" {
 		t.Skip("TEST_DATABASE_URL not set")
 	}
+	if prod := os.Getenv("DATABASE_URL"); prod != "" && sameDatabase(base, prod) {
+		t.Skip("TEST_DATABASE_URL is the production database (DATABASE_URL); point it at a test branch")
+	}
 	schema := fmt.Sprintf("firm_test_%d", time.Now().UnixNano())
 	admin, err := sql.Open("pgx", base)
 	if err != nil {
@@ -623,4 +626,33 @@ func TestPagesAndTotals(t *testing.T) {
 			t.Fatalf("totals must follow a new trade: %+v", tt)
 		}
 	})
+}
+
+// sameDatabase reports whether two Postgres URLs reach the same database on
+// the same endpoint (a Neon pooler host and its direct host count as one).
+func sameDatabase(a, b string) bool {
+	ua, err1 := url.Parse(a)
+	ub, err2 := url.Parse(b)
+	if err1 != nil || err2 != nil {
+		return a == b
+	}
+	host := func(u *url.URL) string { return strings.Replace(strings.ToLower(u.Hostname()), "-pooler.", ".", 1) }
+	return host(ua) == host(ub) && strings.Trim(ua.Path, "/") == strings.Trim(ub.Path, "/")
+}
+
+func TestSameDatabase(t *testing.T) {
+	prod := "postgresql://u:p@ep-cool-1-pooler.eu-central-1.aws.neon.tech/firm?sslmode=require"
+	for _, c := range []struct {
+		url  string
+		same bool
+	}{
+		{"postgresql://u:p@ep-cool-1.eu-central-1.aws.neon.tech/firm?sslmode=require", true},
+		{"postgresql://x:y@EP-COOL-1-POOLER.eu-central-1.aws.neon.tech/firm", true},
+		{"postgresql://u:p@ep-test-2-pooler.eu-central-1.aws.neon.tech/firm?sslmode=require", false},
+		{"postgresql://u:p@ep-cool-1-pooler.eu-central-1.aws.neon.tech/other", false},
+	} {
+		if got := sameDatabase(c.url, prod); got != c.same {
+			t.Errorf("sameDatabase(%s) = %v, want %v", c.url, got, c.same)
+		}
+	}
 }

@@ -464,7 +464,8 @@ type recoveryPlan struct {
 	DayPnLPct           float64            `json:"today_pnl_pct"`
 	LossToRecoverINR    float64            `json:"loss_to_recover_inr"`
 	LossStreak          int                `json:"loss_streak"`
-	ExpectedPerTradeINR float64            `json:"expected_inr_per_trade"`
+	ExpectedPerTradeINR float64            `json:"expected_inr_per_trade"`          // at full size
+	ExpectedAtScaleINR  float64            `json:"expected_inr_per_trade_at_scale"` // × risk_scale; what trades_to_recover divides by
 	TradesToRecover     float64            `json:"trades_to_recover,omitempty"`
 	OpenLosers          []loserView        `json:"open_losers"`
 	Reasons             []string           `json:"reasons"`
@@ -519,8 +520,9 @@ func (f *Firm) recoveryPlan() *recoveryPlan {
 			plan.ExpectedPerTradeINR = round2(sum / float64(n))
 		}
 	}
-	if plan.ExpectedPerTradeINR > 0 && plan.LossToRecoverINR > 0 {
-		plan.TradesToRecover = math.Ceil(plan.LossToRecoverINR / (plan.ExpectedPerTradeINR * plan.Scale))
+	plan.ExpectedAtScaleINR = round2(plan.ExpectedPerTradeINR * plan.Scale)
+	if plan.ExpectedAtScaleINR > 0 && plan.LossToRecoverINR > 0 {
+		plan.TradesToRecover = math.Ceil(plan.LossToRecoverINR / plan.ExpectedAtScaleINR)
 	}
 
 	latest := map[string]model.Forecast{}
@@ -552,7 +554,7 @@ func (f *Firm) recoveryPlan() *recoveryPlan {
 			// The panel's EV charges both legs; the entry leg of a holding is
 			// already paid, and exiting now costs the exit leg.
 			fee := c.FeeRate * 100
-			lv.PanelEVPct, lv.HoldEVPct, lv.HoldCall = round2(fc.Consensus.EVPct), round2(fc.Consensus.EVPct+fee), fc.Recommend
+			lv.PanelEVPct, lv.HoldEVPct, lv.HoldCall = round2(fc.Consensus.EVPct), round2(pooledEV(&fc)+fee), fc.Recommend
 			switch {
 			case fc.Recommend == "exit":
 				lv.Verdict = fmt.Sprintf("exit candidate: the forecast panel calls exit (remaining-trade EV %+.2f%%, %.0f%% confirmations; house rule 2)", lv.HoldEVPct, fc.ConfirmScore*100)

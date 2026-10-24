@@ -126,6 +126,7 @@ type Forecast struct {
 	PanelPTarget  float64         `json:"panel_p_target"`
 	PanelEVPct    float64         `json:"panel_ev_pct"` // EV on the panel's own pooled numbers, after costs
 	Consensus     OutcomeProbs    `json:"consensus"`
+	Raw           *OutcomeProbs   `json:"raw_consensus,omitempty"` // the pooled forecast before recalibration
 	BaseWeight    float64         `json:"base_weight"`
 	Dispersion    float64         `json:"dispersion"`
 	Checks        []Check         `json:"checks"`
@@ -296,13 +297,14 @@ type Position struct {
 	UnrealizedINR float64   `json:"unrealized_inr"`
 	UnrealizedPct float64   `json:"unrealized_pct"`
 	// Trend Desk positions only.
-	Book         string  `json:"book,omitempty"`         // "desk"
-	Side         string  `json:"side,omitempty"`         // "short" for a futures short, empty for a long
-	ExtremeUSDT  float64 `json:"extreme_usdt,omitempty"` // highest close since entry (long) or lowest (short), for the trailing stop
-	InitStopUSDT float64 `json:"initial_stop_usdt,omitempty"`
-	FundingINR   float64 `json:"funding_inr,omitempty"` // funding received (+) or paid (−) while open
-	EntryReason  string  `json:"entry_reason,omitempty"`
-	Strategy     string  `json:"strategy,omitempty"` // desk sleeve: "trend" or "btc_regime"
+	Book         string    `json:"book,omitempty"`         // "desk"
+	Side         string    `json:"side,omitempty"`         // "short" for a futures short, empty for a long
+	ExtremeUSDT  float64   `json:"extreme_usdt,omitempty"` // highest close since entry (long) or lowest (short), for the trailing stop
+	InitStopUSDT float64   `json:"initial_stop_usdt,omitempty"`
+	FundingINR   float64   `json:"funding_inr,omitempty"` // funding received (+) or paid (−) while open
+	FundingAt    time.Time `json:"funding_at,omitempty"`  // the last funding settlement booked
+	EntryReason  string    `json:"entry_reason,omitempty"`
+	Strategy     string    `json:"strategy,omitempty"` // desk sleeve: "trend" or "btc_regime"
 }
 
 // EquityPoint is one mark-to-market snapshot of the book.

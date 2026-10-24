@@ -49,10 +49,17 @@ func (f *Firm) holdValueOf(pos *model.Position, cd *market.CoinData, hist []mark
 // the consensus moved the base rate's target probability by some amount in
 // log-odds at the template levels, and the same shift is applied here.
 func tiltHold(hv *model.HoldValue, fc *model.Forecast) {
-	if hv == nil || fc == nil || hv.PTarget <= 0 || hv.PTarget >= 1 || fc.Base.PTarget <= 0 || fc.Base.PTarget >= 1 || fc.Consensus.PTarget <= 0 || fc.Consensus.PTarget >= 1 {
+	if hv == nil || fc == nil {
 		return
 	}
-	shift := logit(fc.Consensus.PTarget) - logit(fc.Base.PTarget)
+	pooled := fc.Consensus.PTarget
+	if fc.Raw != nil {
+		pooled = fc.Raw.PTarget // the panel's view, before the entry recalibration
+	}
+	if hv.PTarget <= 0 || hv.PTarget >= 1 || fc.Base.PTarget <= 0 || fc.Base.PTarget >= 1 || pooled <= 0 || pooled >= 1 {
+		return
+	}
+	shift := logit(pooled) - logit(fc.Base.PTarget)
 	pT := sigmoid(logit(hv.PTarget) + shift)
 	rest, oldRest := 1-pT, 1-hv.PTarget
 	if oldRest <= 0 {

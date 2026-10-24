@@ -3,6 +3,7 @@ package firm
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -117,6 +118,49 @@ func (f *Firm) mathSections(p *Pack, coins []string) {
 		if sheets := r.sheetsFor(coins); len(sheets) > 0 {
 			p.Add(ScopeMathSheets, "Math engine sheets", sheets)
 		}
+	}
+}
+
+// followUpMaxAge is how long a follow-up task may wait before its question is stale.
+const followUpMaxAge = 6 * time.Hour
+
+// restoreFollowUps re-queues the follow-up tasks a restart left queued or
+// running (the queue lives in memory) and expires those older than
+// followUpMaxAge.
+func (f *Firm) restoreFollowUps() {
+	var queue []*model.Task
+	expired := 0
+	for _, status := range []string{"queued", "running"} {
+		ts, err := f.store.ListTasks("", status, 0, 1000)
+		if err != nil {
+			f.log("warn", "task", "ceo", 0, "Could not reload queued follow-up tasks: "+err.Error(), nil)
+			continue
+		}
+		for i := range ts {
+			t := &ts[i]
+			if t.Origin != "follow_up" {
+				continue
+			}
+			if time.Since(t.CreatedAt) > followUpMaxAge {
+				now := time.Now()
+				t.Status, t.Error, t.CompletedAt = "expired", fmt.Sprintf("not run before a restart and older than %s", followUpMaxAge), &now
+				f.store.SaveTask(t)
+				expired++
+				continue
+			}
+			if t.Status != "queued" {
+				t.Status = "queued"
+				f.store.SaveTask(t)
+			}
+			queue = append(queue, t)
+		}
+	}
+	sort.Slice(queue, func(i, j int) bool { return queue[i].ID < queue[j].ID })
+	f.mu.Lock()
+	f.followUps = append(queue, f.followUps...)
+	f.mu.Unlock()
+	if len(queue) > 0 || expired > 0 {
+		f.log("info", "task", "ceo", 0, fmt.Sprintf("Follow-up tasks after the restart: %d re-queued, %d expired (older than %s)", len(queue), expired, followUpMaxAge), nil)
 	}
 }
 

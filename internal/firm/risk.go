@@ -299,7 +299,7 @@ func (f *Firm) complianceMonitor(p *model.Proposal, snap *market.Snapshot, l *Le
 		}
 		add("data quality", "pass", "data quality checks clean")
 		if cd := snap.Coins[p.Coin]; cd != nil && cd.QuoteVol24h < f.cfg.MinVolumeUSDT {
-			return fail("liquidity policy", fmt.Sprintf("24h volume $%.0fM below policy minimum $%.0fM", cd.QuoteVol24h/1e6, f.cfg.MinVolumeUSDT/1e6))
+			return fail("liquidity policy", fmt.Sprintf("24h volume $%.2fM below policy minimum $%.2fM", cd.QuoteVol24h/1e6, f.cfg.MinVolumeUSDT/1e6))
 		}
 		add("liquidity policy", "pass", "24h volume above policy minimum")
 		if panelVeto(fc) {
@@ -336,7 +336,36 @@ func (f *Firm) limitsView(l *Ledger) map[string]any {
 		"max_slippage_bps":       f.cfg.MaxSlippageBps,
 		"trades_today":           l.TradesToday,
 		"max_trades_per_day":     tradeLimit(f.cfg.MaxTradesPerDay),
+		"rules_book_mandate":     f.deskMandate(),
+		"rules_book_event_check": f.vetoSummary(),
+		"trend_filter":           f.trendFilterView(),
 	}
+}
+
+// deskMandate is the Trend Desk's standing mandate and limits.
+func (f *Firm) deskMandate() any {
+	c := f.cfg
+	if !c.TrendDesk {
+		return "off"
+	}
+	return map[string]any{"approval": "pre-approved rules (one council): the approval chain does not review rules trades; the Event Risk Officer checks each for hard news",
+		"shorts": c.TrendShorts, "risk_per_trade_pct": c.TrendRiskPct, "max_positions": c.TrendMaxPositions,
+		"max_weight_pct": c.TrendMaxWeightPct, "btc_regime_sleeve": c.BTCRegime, "btc_regime_alloc_pct": c.BTCRegimeAllocPct}
+}
+
+// trendFilterView is the committee's trend filter and the BTC regime it reads now.
+func (f *Firm) trendFilterView() any {
+	if !f.cfg.TrendFilter {
+		return "off"
+	}
+	f.trend.mu.Lock()
+	regime := strings.ReplaceAll(f.trend.regime, "_", "-")
+	f.trend.mu.Unlock()
+	if regime == "" {
+		regime = "unknown (no trend data yet)"
+	}
+	return map[string]any{"rule": "a committee BUY needs the coin above its 30-day EMA and a BTC regime (10d/30d EMA of hourly closes) that is not risk-off",
+		"btc_regime_now": regime}
 }
 
 // confirm is the trade-confirmation analyst's arithmetic check of an

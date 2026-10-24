@@ -274,6 +274,7 @@ func newsSchema() js {
 // report what matters.
 func (r *cycleRun) newsOfficer() (string, error) {
 	f := r.f
+	defer r.doneNewsRaw()
 	ctx, cancel := context.WithTimeout(r.ctx, 60*time.Second)
 	defer cancel()
 	heads, errs := f.mkt.Headlines(ctx, time.Now().Add(-24*time.Hour))
@@ -284,14 +285,35 @@ func (r *cycleRun) newsOfficer() (string, error) {
 			errs = append(errs, "Binance announcements: "+e.Error())
 		}
 	}
-	var pairNotes []string
+	var pairNotes, unreadNotes []string
 	if err1 == nil {
 		ds := market.SpotDelistings(delist)
-		removals := f.mkt.PairRemovals(ctx, delist, 14*24*time.Hour)
+		removals, unread := f.mkt.PairRemovals(ctx, delist, 14*24*time.Hour)
 		for _, d := range removals {
 			pairNotes = append(pairNotes, d.Title)
 		}
+		unreadNotes = unread
 		f.setDelistings(r.c.ID, append(ds, removals...))
+	}
+	// Binance's live status of the firm's pairs settles whether any of them
+	// has been removed, whatever a notice says or fails to say.
+	status := map[string]any{}
+	pairs, perr := f.mkt.SpotStatus(ctx, union(r.snap.Order, f.markCoins()))
+	r.setNewsRaw(&newsRaw{heads: heads, anns: append(append([]market.Announcement{}, delist...), latest...), status: pairs})
+	if perr != nil {
+		status["error"] = "Binance exchangeInfo unavailable: " + perr.Error()
+	} else {
+		var trading, other []string
+		for c, s := range pairs {
+			if s == "TRADING" {
+				trading = append(trading, c)
+			} else {
+				other = append(other, c+" "+s)
+			}
+		}
+		sort.Strings(trading)
+		sort.Strings(other)
+		status["trading"], status["not_trading"] = trading, orNone(other)
 	}
 	var anns []map[string]string
 	for _, a := range append(delist, latest...) {
@@ -337,6 +359,10 @@ The firm's coins: %s. Held now: %s.
 			p.Add(ScopeMarketNews, fmt.Sprintf("Headlines from the crypto press, last 24 hours (%d)", len(items)), items)
 			p.Add(ScopeMarketNews, "Binance announcements, last 30 days (delistings and exchange news)", anns)
 			p.Add(ScopeMarketNews, "USDT pairs removed by Binance's pair-removal notices (read from their bodies; a removed COIN/USDT pair blocks buys like a delisting)", orNone(pairNotes))
+			if len(unreadNotes) > 0 {
+				p.Add(ScopeMarketNews, "Pair-removal notices whose body could not be read (the pairs they remove are unknown; use the live status below)", unreadNotes)
+			}
+			p.Add(ScopeMarketNews, "Binance spot status of the firm's USDT pairs now (exchangeInfo): a pair still TRADING has not been removed; report a coin as removed only if its pair is not TRADING or a notice names it", status)
 		},
 		Mock: func() any {
 			return map[string]any{"summary": fmt.Sprintf("%d headlines read; nothing material for the firm's coins (simulated).", len(items)), "market_wide": []any{}, "coin_events": []any{}, "confidence": 50}
@@ -790,7 +816,7 @@ func (r *cycleRun) startIntel(i int) {
 	r.mu.Lock()
 	now := time.Now()
 	c.Stages[i].Status, c.Stages[i].StartedAt = "running", &now
-	r.posDone, r.newsDone = make(chan struct{}), make(chan struct{})
+	r.posDone, r.newsDone, r.newsRawDone = make(chan struct{}), make(chan struct{}), make(chan struct{})
 	r.mu.Unlock()
 	r.publish()
 	f.log("info", "stage", stageDefs[i].Lead, c.ID, "Stage started: "+c.Stages[i].Name, nil)

@@ -13,6 +13,7 @@ import (
 
 	"cryptofirm/internal/market"
 	"cryptofirm/internal/model"
+	"cryptofirm/internal/store"
 )
 
 type stageDef struct{ Key, Name, Dept, Lead string }
@@ -21,7 +22,7 @@ var stageDefs = []stageDef{
 	{"market_data", "Market Data", "technology", "market_data_engineer"},
 	{"learning", "Learning & Recovery Plan", "risk", "recovery_decider"},
 	{"intel", "Reporting Officers", "research", "news_officer"},
-	{"trend_desk", "Trend Desk", "quant", "trend_trader"},
+	{"trend_desk", "Rules Book & Event Check", "quant", "trend_trader"},
 	{"screening", "Quant Screen", "quant", "signal_engine"},
 	{"research", "Research & Forecast Panel", "research", "head_research"},
 	{"consensus", "Consensus & Confirmation", "research", "forecast_aggregator"},
@@ -213,6 +214,12 @@ type cycleRun struct {
 	alloc       *allocPlan
 	posDone     chan struct{}
 	newsDone    chan struct{}
+
+	// The News Officer's raw feeds, published as soon as they are fetched,
+	// for the event check on the rules book (council.go).
+	raw         *newsRaw
+	rawOnce     sync.Once
+	newsRawDone chan struct{}
 }
 
 // sysStage maps deterministic agents to the stage they work in, so their
@@ -265,7 +272,7 @@ func (r *cycleRun) publish() {
 	cp.Candidates = append([]string{}, r.c.Candidates...)
 	cp.Ideas = append([]string{}, r.c.Ideas...)
 	r.mu.Unlock()
-	r.f.store.SaveCycle(&cp)
+	r.f.storeErr(fmt.Sprintf("cycle #%d", cp.ID), r.f.store.SaveCycle(&cp))
 	r.f.bus.Publish("cycle", &cp)
 }
 
@@ -783,7 +790,6 @@ Method (superforecasting): start from the base rate, then adjust only for specif
 				p.Add(ScopeForecastBrief, "Forecast brief: the trades to forecast and their statistical base rates", r.forecastBrief(coins))
 				p.Add(ScopeQuantScreen, "Quant opportunity scan (optimised levels, expected value per trade)", r.scanDigest(coins))
 				p.Add(ScopeCorrelations, "Return correlations (72h, hourly)", func() any { return market.Correlations(r.snap, coins, 72) })
-				p.Add(ScopeForecastHistory, "Forecast track record", func() any { return f.forecastHistory(10) })
 			},
 			Mock: func() any { return mockAnalyst(r, coins) },
 		}, &out)
@@ -999,22 +1005,31 @@ func (r *cycleRun) portfolio(st *model.StageRecord) (string, any, error) {
 			}
 		}
 	}
+	// The trend filter is a hard check in the risk engine: a BUY it blocks
+	// cannot pass, so blocked coins are neither sized nor offered to the PM.
+	gate := r.buyGate()
 	// Holdings whose add would pass as a new buy are opportunities too.
 	var addCoins, addNotes []string
 	for _, c := range r.held {
-		if fc := r.forecasts[c]; fc != nil && fc.Held && fc.SizeMultiple > 0 {
+		if fc := r.forecasts[c]; fc != nil && fc.Held && fc.SizeMultiple > 0 && gate.ok(c) {
 			addCoins = append(addCoins, c)
 			addNotes = append(addNotes, fmt.Sprintf("%s (EV %+.2f%%, %d/%d confirmations, size multiple %.2f)", c, fc.Consensus.EVPct, fc.ConfirmPassed, fc.ConfirmTotal, fc.SizeMultiple))
 		}
 	}
-	if len(r.ideas) == 0 && !exitReview && len(addCoins) == 0 {
-		return "", nil, skip("no ideas, no qualifying adds and no position flagged for reduction")
-	}
-	var ideaCoins []string
+	var ideaCoins, liveIdeas []string
 	for _, i := range r.ideas {
 		ideaCoins = append(ideaCoins, i.Coin)
+		if gate.ok(i.Coin) {
+			liveIdeas = append(liveIdeas, i.Coin)
+		}
 	}
-	buyCoins := union(ideaCoins, addCoins)
+	if len(liveIdeas) == 0 && !exitReview && len(addCoins) == 0 {
+		if len(gate.blocked) > 0 {
+			return "", nil, skip("no BUY can pass the trend filter (%s) and no position is flagged for reduction", gate.summary())
+		}
+		return "", nil, skip("no ideas, no qualifying adds and no position flagged for reduction")
+	}
+	buyCoins := union(liveIdeas, addCoins)
 	scope := union(ideaCoins, r.held)
 
 	if r.paDone != nil {
@@ -1035,7 +1050,7 @@ func (r *cycleRun) portfolio(st *model.StageRecord) (string, any, error) {
 	learned := map[string]*model.LearnScore{}
 	eqNow := f.book().Equity()
 	for _, i := range r.ideas {
-		if s := r.sheets[i.Coin]; s != nil && i.Direction == "long" {
+		if s := r.sheets[i.Coin]; s != nil && i.Direction == "long" && gate.ok(i.Coin) {
 			sz := f.sizingRef(eqNow, r.snap.USDTINR, s.EntryUSDT, s.StopUSDT, r.halfKelly(i.Coin, s), sizingVol(s), s.VaR95Pct)
 			learned[i.Coin] = r.decide(sz, i.Coin, "pm", r.ideaEV(i.Coin, s), s.RewardRisk, s.StopPct, s)
 			sizing[i.Coin] = sz
@@ -1052,6 +1067,9 @@ func (r *cycleRun) portfolio(st *model.StageRecord) (string, any, error) {
 		r.riskAllocator(buyCoins, sizing)
 	}
 	addLine := "\n- The Risk Allocator's plan (in your briefing) ranks the ideas and adds by expected rupees per rupee of stress and sizes each to fit the remaining stress, VaR, exposure, cash and slots. Follow its order and sizes unless you give a specific reason, and propose its swaps when they gain (SELL the holding, BUY the candidate): an approved sell's freed capacity counts for the buy in the same cycle." + f.delistNote()
+	if len(gate.blocked) > 0 {
+		addLine += "\n- " + gate.instruction()
+	}
 	if len(addNotes) > 0 {
 		addLine += "\n- Holdings whose add qualifies this cycle exactly as a new buy would (consensus EV, confirmations and panel gate): " + strings.Join(addNotes, "; ") + ". Propose an add as a BUY of the held coin at its consensus entry, stop and target, sized calculator × size multiple, and rank it with the new ideas by expected rupees. When there are no new ideas, the adds are this cycle's positive-EV trades."
 	}
@@ -1927,8 +1945,8 @@ func (r *cycleRun) settlement(st *model.StageRecord) (string, any, error) {
 		l := f.book()
 		f.recordEquity(l)
 		chk := f.pnlCheck()
-		s := fmt.Sprintf("Equity ₹%.2f (%+.2f%%), cash ₹%.2f, invested ₹%.2f, realised ₹%+.2f, unrealised ₹%+.2f; P&L identity gap ₹%.4f, %v break(s)", l.Equity(),
-			(l.Equity()-l.StartingCapital)/l.StartingCapital*100, l.Cash, l.invested(), l.RealizedINR, l.unrealized(), chk["identity_gap_inr"], chk["breaks"])
+		s := fmt.Sprintf("Equity ₹%.2f (%+.2f%%), cash ₹%.2f, invested ₹%.2f (committee ₹%.2f, rules book ₹%.2f), realised ₹%+.2f, unrealised ₹%+.2f; P&L identity gap ₹%.4f, %v break(s)", l.Equity(),
+			(l.Equity()-l.StartingCapital)/l.StartingCapital*100, l.Cash, l.invested()+l.deskValue(), l.invested(), l.deskValue(), l.RealizedINR, l.unrealized(), chk["identity_gap_inr"], chk["breaks"])
 		parts = append(parts, s)
 		b, _ := json.MarshalIndent(chk, "", "  ")
 		return s, "Equity − starting capital must equal realised + unrealised P&L, realised P&L must equal the sum of closed trades, and each trade's market − execution − fees must equal its P&L.\n\n```json\n" + string(b) + "\n```", nil
@@ -1995,8 +2013,16 @@ func (r *cycleRun) reporting(st *model.StageRecord) (string, any, error) {
 	f.forceReport = false
 	f.status.ReportsPending = false
 	f.mu.Unlock()
+	overdue := ""
+	if !due && f.cfg.ReportEvery > 0 {
+		overdue = f.reportsOverdue(r.c.ID)
+		due = overdue != ""
+	}
 	if !due {
 		return "", nil, skip("reports are due every %d cycles", f.cfg.ReportEvery)
+	}
+	if overdue != "" {
+		f.log("info", "report", "ceo", r.c.ID, "Reports are overdue, catching up: "+overdue, nil)
 	}
 	reports, err := f.runReports(r.ctx, r.c.ID)
 	if err != nil && len(reports) == 0 {
@@ -2007,6 +2033,25 @@ func (r *cycleRun) reporting(st *model.StageRecord) (string, any, error) {
 		titles = append(titles, rp.Title)
 	}
 	return fmt.Sprintf("%d report(s): %s", len(reports), strings.Join(titles, "; ")), nil, nil
+}
+
+// reportsOverdue names the periodic reports whose latest edition is at least
+// ReportEvery cycles old, as when the cycle that was due for them was
+// interrupted; "" when none is.
+func (f *Firm) reportsOverdue(cycle int64) string {
+	var late []string
+	for _, kind := range []string{"performance", "audit", "investor", "ceo", "board"} {
+		rs, err := f.store.PageReports(kind, store.Page{Limit: 1})
+		if err != nil {
+			continue
+		}
+		if len(rs) == 0 {
+			late = append(late, kind+" (none yet)")
+		} else if cycle-rs[0].CycleID >= int64(f.cfg.ReportEvery) {
+			late = append(late, fmt.Sprintf("%s (last at cycle %d)", kind, rs[0].CycleID))
+		}
+	}
+	return strings.Join(late, ", ")
 }
 
 // ---------- dossier ----------
@@ -2197,10 +2242,14 @@ func (r *cycleRun) refreshMarket(coins []string) {
 func (r *cycleRun) systematicSleeve(seen map[string]bool) {
 	f := r.f
 	l := f.book()
+	gate := r.buyGate()
 	var picks []*model.Forecast
 	for _, c := range r.candidates {
 		fc := r.forecasts[c]
 		if fc == nil || !fc.Selected || fc.Recommend != "buy" || seen[c] || l.held(c) || fc.Consensus.EVPct < f.cfg.SystematicMinEV || fc.ConfirmScore < f.cfg.SystematicMinConf {
+			continue
+		}
+		if !gate.ok(c) {
 			continue
 		}
 		picks = append(picks, fc)
@@ -2228,7 +2277,11 @@ func (r *cycleRun) systematicSleeve(seen map[string]bool) {
 	}
 	if len(picks) == 0 {
 		f.sysWork("systematic_trader", r.c.ID, "Systematic sleeve", func() (string, string, error) {
-			return fmt.Sprintf("No reviewed consensus idea left unproposed with EV ≥ %+.2f%% and ≥ %.0f%% confirmations", f.cfg.SystematicMinEV, f.cfg.SystematicMinConf*100), "", nil
+			s := fmt.Sprintf("No reviewed consensus idea left unproposed with EV ≥ %+.2f%% and ≥ %.0f%% confirmations", f.cfg.SystematicMinEV, f.cfg.SystematicMinConf*100)
+			if len(gate.blocked) > 0 {
+				s += " that passes the trend filter (" + gate.summary() + ")"
+			}
+			return s, "", nil
 		})
 		return
 	}

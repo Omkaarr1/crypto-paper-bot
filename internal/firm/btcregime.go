@@ -27,7 +27,9 @@ type btcRegimeView struct {
 	Action    string                `json:"action,omitempty"`
 }
 
-func (r *cycleRun) runBTCRegime(st *deskState) *btcRegimeView {
+// btcRegimeSignal reads the sleeve's daily decision; applyBTCRegime trades
+// it after the event check.
+func (r *cycleRun) btcRegimeSignal() *btcRegimeView {
 	f := r.f
 	p := strategy.RegimeDefaults()
 	v := &btcRegimeView{AllocPct: f.cfg.BTCRegimeAllocPct, Holding: "cash"}
@@ -53,16 +55,44 @@ func (r *cycleRun) runBTCRegime(st *deskState) *btcRegimeView {
 			break
 		}
 	}
-	r.applyBTCRegime(st, v, p)
 	return v
 }
 
-// applyBTCRegime moves the sleeve's BTC position to the signal in v.
-func (r *cycleRun) applyBTCRegime(st *deskState, v *btcRegimeView, p strategy.RegimeParams) {
+// btcRegimeEntry is the sleeve's new position for the event check, if the
+// daily decision opens one.
+func (r *cycleRun) btcRegimeEntry(v *btcRegimeView, l *Ledger) (checkItem, bool) {
+	last := v.Signal
+	if !last.Ready || last.Want == 0 || last.Frac < 0.05 {
+		return checkItem{}, false
+	}
+	cur := 0
+	if pos := l.Desk["BTC"]; pos != nil {
+		if pos.Strategy != "btc_regime" {
+			return checkItem{}, false
+		}
+		cur = 1
+		if pos.Side == "short" {
+			cur = -1
+		}
+	}
+	if cur == last.Want {
+		return checkItem{}, false
+	}
+	side := map[int]string{1: "long", -1: "short"}[last.Want]
+	return checkItem{Coin: "BTC", Kind: "entry", Side: side, Strategy: "btc_regime", SizeINR: round2(l.Equity() * r.f.cfg.BTCRegimeAllocPct / 100 * last.Frac), Why: v.Why}, true
+}
+
+// applyBTCRegime moves the sleeve's BTC position to the signal in v; a new
+// position the event check blocked is followed as a shadow trade instead.
+func (r *cycleRun) applyBTCRegime(st *deskState, v *btcRegimeView, p strategy.RegimeParams, chk map[string]checkResult, sb *shadowBook) {
 	f := r.f
 	last := v.Signal
 	l := f.book()
 	v.SleeveINR = round2(l.Equity() * f.cfg.BTCRegimeAllocPct / 100)
+	if res := chk["BTC|position"]; res.blocks() {
+		v.Action, v.Holding = "closed early by the event check; no new position this cycle", "cash"
+		return
+	}
 	pos := l.Desk["BTC"]
 	cur := 0
 	if pos != nil {
@@ -137,11 +167,22 @@ func (r *cycleRun) applyBTCRegime(st *deskState, v *btcRegimeView, p strategy.Re
 	if last.Want < 0 {
 		action, side = "SHORT", "short"
 	}
-	if r.deskOpen(st, l, deskOrder{Coin: "BTC", Action: action, Price: cd.PriceUSDT, Size: sleeve * last.Frac, Why: v.Why,
+	order := deskOrder{Coin: "BTC", Action: action, Price: cd.PriceUSDT, Size: sleeve * last.Frac, Why: v.Why,
 		Strategy: "btc_regime", Origin: "btc_regime", Horizon: "until the daily regime changes",
 		Rationale: fmt.Sprintf("BTC regime sleeve %s: %s. Size = %.0f%% sleeve (₹%.0f) × %.0f%% vol target / %.0f%% realised vol, capped at %.0f%%. No stop: the position changes only on the daily regime decision (tested 2018–2026: 33%% a year, 30%% max drawdown, 14 of 18 BTC down swings positive).",
 			side, v.Why, f.cfg.BTCRegimeAllocPct, sleeve, p.TargetVol*100, last.Vol*100, p.MaxFrac*100),
-		Checks: []model.Check{{Agent: "trend_trader", Name: "BTC regime", Result: "pass", Detail: v.Why}}}) {
+		Checks: []model.Check{{Agent: "trend_trader", Name: "BTC regime", Result: "pass", Detail: v.Why}}}
+	if res, ok := chk["BTC|entry"]; ok {
+		if res.blocks() {
+			r.vetoProposal(order, res)
+			sb.add(&shadowTrade{Kind: "veto", Coin: "BTC", Side: side, Strategy: "btc_regime", Category: res.Category, Evidence: res.Evidence, By: res.By,
+				CycleID: r.c.ID, OpenedAt: time.Now(), EntryUSDT: cd.PriceUSDT, SizeINR: order.Size, CostPct: f.roundTripCostPct()})
+			act("veto " + res.line())
+			return
+		}
+		order.Event = &res
+	}
+	if r.deskOpen(st, l, order) {
 		v.Holding = side
 		v.Action = st.Actions[len(st.Actions)-1]
 	}

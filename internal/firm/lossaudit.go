@@ -226,8 +226,15 @@ func (f *Firm) decisionFacts(p *model.Proposal) map[string]any {
 	if p.Sizing != nil {
 		d["sizing_binding"] = p.Sizing.Binding
 	}
-	if c, err := f.store.GetCycleSummary(p.CycleID); err == nil {
-		d["regime"] = c.Regime
+	if c, err := f.store.GetCycleSummary(p.CycleID); err == nil && c.Regime != "" {
+		// The Head of Research's market view, not the BTC trend rule the risk engine applies.
+		d["research_regime"] = c.Regime + " (the research desk's view; the binding rule is trend_filter)"
+	}
+	d["trend_filter"] = "no trend-filter check (it predates the filter, or the filter was off)"
+	for _, c := range p.Checks {
+		if c.Name == "trend filter" {
+			d["trend_filter"] = c.Result + ": " + c.Detail
+		}
 	}
 	if p.ForecastID > 0 {
 		if fc, err := f.store.GetForecast(p.ForecastID); err == nil {

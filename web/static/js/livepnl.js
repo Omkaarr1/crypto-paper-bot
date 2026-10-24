@@ -170,7 +170,7 @@ export function livePnL() {
     const before = new Map((prev?.marks || []).map((m) => [markKey(m), m]));
     if (!prev) before.clear();
     $("[data-chips]").innerHTML = marks.length
-      ? marks.map((m) => String(html`<div class="lp-chip" data-key="${markKey(m)}" title="${m.book === "desk" ? "Trend Desk" : "Committee"} ${m.side}">
+      ? marks.map((m) => String(html`<div class="lp-chip" data-key="${markKey(m)}" title="${m.book === "desk" ? "Rules book" : "Committee"} ${m.side}">
           <b>${m.coin}</b><span class="lp-side ${m.side === "short" ? "down" : "up"}">${m.side === "short" ? "S" : "L"}</span>
           <span class="num text-2">${price(m.price)}</span>
           <span class="num ${cls(m.pnl)}">${sinr(m.pnl)}</span><span class="tiny num ${cls(m.pnl_pct)}">${pct(m.pnl_pct)}</span></div>`)).join("")

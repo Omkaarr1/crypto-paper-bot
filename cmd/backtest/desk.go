@@ -28,6 +28,12 @@ func deskSeries(d *dataset, p strategy.Params) map[string]*strategy.Series {
 // hourly cycle: ratchet stops, exit broken trends, then enter in the regime's
 // direction (longs when BTC is risk-on, shorts when it is risk-off).
 func desk(name string, ser map[string]*strategy.Series, p strategy.Params, shorts bool) strat {
+	return deskFiltered(name, ser, p, shorts, nil)
+}
+
+// deskFiltered is desk with a size multiple per entry (coin, bar): 1 takes
+// the rule's trade, 0.5 halves it, 0 skips it. A nil filter takes them all.
+func deskFiltered(name string, ser map[string]*strategy.Series, p strategy.Params, shorts bool, filter func(coin string, t, side int) float64) strat {
 	return strat{name: name, step: func(s *sim, t int) {
 		btc := ser["BTC"]
 		for _, pos := range s.pos {
@@ -84,12 +90,18 @@ func desk(name string, ser map[string]*strategy.Series, p strategy.Params, short
 			se := ser[x.coin]
 			eq, _ := s.value(t)
 			px := se.Close[t]
+			w := 1.0
+			if filter != nil {
+				if w = filter(x.coin, t, side); w <= 0 {
+					continue
+				}
+			}
 			if side > 0 {
 				stop := strategy.InitialStop(se, t, p)
-				s.open(x.coin, 1, t, math.Min(strategy.Size(eq, px, stop, p), s.cash), stop, 0, 0, 0, "desk-long")
+				s.open(x.coin, 1, t, math.Min(w*strategy.Size(eq, px, stop, p), s.cash), stop, 0, 0, 0, "desk-long")
 			} else {
 				stop := strategy.ShortInitialStop(se, t, p)
-				s.open(x.coin, -1, t, math.Min(strategy.ShortSize(eq, px, stop, p), s.cash), stop, 0, 0, 0, "desk-short")
+				s.open(x.coin, -1, t, math.Min(w*strategy.ShortSize(eq, px, stop, p), s.cash), stop, 0, 0, 0, "desk-short")
 			}
 		}
 	}}

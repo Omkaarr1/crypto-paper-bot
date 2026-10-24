@@ -47,15 +47,17 @@ type workNote struct {
 }
 
 type Firm struct {
-	cfg    config.Config
-	store  *store.Store
-	bus    *events.Bus
-	mkt    *market.Client
-	runner llm.Runner
-	org    *Org
-	gate   *Gate
-	ev     *Evidence
-	sem    chan struct{}
+	cfg   config.Config
+	store *store.Store
+	bus   *events.Bus
+	mkt   *market.Client
+	// fundingFeed is Binance's funding history (a stub in tests).
+	fundingFeed func(ctx context.Context, coin string, since time.Time) ([]market.FundingEvent, bool, error)
+	runner      llm.Runner
+	org         *Org
+	gate        *Gate
+	ev          *Evidence
+	sem         chan struct{}
 
 	ledgerMu sync.Mutex
 	ledger   *Ledger
@@ -70,7 +72,10 @@ type Firm struct {
 	run         *cycleRun
 	latencyMin  float64 // EWMA of market-snapshot → execution delay, minutes
 	delist      []market.Delisting
-	trend       trendCache // the Trend Desk's hourly history and signals
+
+	warnMu sync.Mutex
+	warnAt map[string]time.Time // warnLimited's last warning per key
+	trend  trendCache           // the Trend Desk's hourly history and signals
 
 	runNow  chan string
 	reviewQ chan int64
@@ -87,6 +92,7 @@ func New(cfg config.Config, st *store.Store, bus *events.Bus) (*Firm, error) {
 		sem: make(chan struct{}, max(1, cfg.LLMConcurrency)), lastWork: map[string]workNote{},
 		runNow: make(chan string, 1), reviewQ: make(chan int64, 64),
 	}
+	f.fundingFeed = f.mkt.FundingSince
 	switch cfg.LLMMode {
 	case "mock":
 		f.runner = llm.Mock{}
@@ -135,6 +141,7 @@ func (f *Firm) Start(ctx context.Context) {
 	f.log("info", "system", "ceo", 0, fmt.Sprintf("%s opened for business with %d agents in %d departments (AI mode: %s, model: %s, effort: %s)",
 		f.cfg.FirmName, len(f.org.Agents), len(f.org.Departments), f.cfg.LLMMode, f.cfg.ModelDefault, f.cfg.Effort), nil)
 	f.memo(0, "ceo", "all", "bulletin", "Firm online", fmt.Sprintf("%s is online. Book equity ₹%.0f. Cycles every %s.", f.cfg.FirmName, f.book().Equity(), f.cfg.CycleInterval), "", "")
+	f.restoreFollowUps()
 	go f.scheduler(ctx)
 	go f.monitor(ctx)
 	go f.reviewWorker(ctx)
@@ -260,6 +267,30 @@ func (f *Firm) log(level, kind, agent string, cycle int64, msg string, data any)
 		fmt.Fprintln(os.Stderr, "event:", err)
 	}
 	f.bus.Publish("event", e)
+}
+
+// warnLimited logs a warning at most once every 10 minutes per key, so a
+// failing write or feed is reported without flooding the log.
+func (f *Firm) warnLimited(key, kind, agent, msg string) {
+	f.warnMu.Lock()
+	if f.warnAt == nil {
+		f.warnAt = map[string]time.Time{}
+	}
+	if time.Since(f.warnAt[key]) < 10*time.Minute {
+		f.warnMu.Unlock()
+		return
+	}
+	f.warnAt[key] = time.Now()
+	f.warnMu.Unlock()
+	fmt.Fprintln(os.Stderr, "warn:", msg)
+	f.log("warn", kind, agent, 0, msg, nil)
+}
+
+// storeErr reports a failed write to the store.
+func (f *Firm) storeErr(what string, err error) {
+	if err != nil {
+		f.warnLimited("store:"+what, "system", "ceo", fmt.Sprintf("Could not save %s: %v", what, err))
+	}
 }
 
 // memo records a message. Upward memos and task results may only travel

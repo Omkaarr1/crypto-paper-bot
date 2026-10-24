@@ -54,6 +54,9 @@ type deskState struct {
 	Actions    []string        `json:"actions"`
 	Skipped    []string        `json:"skipped,omitempty"`
 	BTC        *btcRegimeView  `json:"btc_regime,omitempty"`
+	Check      *eventCheckView `json:"event_check,omitempty"`
+	Score      *vetoScore      `json:"veto_scorecard,omitempty"`
+	Settled    []*shadowTrade  `json:"shadows_settled,omitempty"`
 }
 
 func (f *Firm) trendParams() strategy.Params {
@@ -246,7 +249,8 @@ func (f *Firm) deskSummary(l *Ledger) map[string]any {
 	regime := f.trend.regime
 	f.trend.mu.Unlock()
 	return map[string]any{"regime": regime, "positions": pos, "gross_exposure_inr": round2(l.deskGross()),
-		"note": "Rules-based book (trend following with trailing stops, longs in risk-on, perpetual shorts in risk-off), run by the Trend Desk under a pre-approved mandate. Its coins are off-limits to committee proposals."}
+		"note":        "The rules book (trend following with trailing stops, longs in risk-on, perpetual shorts in risk-off; BTC regime sleeve), decided by the Trend Rules under a pre-approved mandate and event-checked by the Event Risk Officer. Its coins are off-limits to committee proposals.",
+		"event_check": f.vetoSummary()}
 }
 
 // trendDesk is the cycle stage.
@@ -264,6 +268,9 @@ func (r *cycleRun) trendDesk(st *model.StageRecord) (string, any, error) {
 		} else {
 			summary = fmt.Sprintf("%s; %s", out.RegimeText, strings.Join(out.Actions, "; "))
 		}
+		if out.Check != nil && f.cfg.NewsVeto {
+			summary += " · event check: " + out.Check.Summary
+		}
 		var b strings.Builder
 		fmt.Fprintf(&b, "Regime: %s\n\nRules: long when BTC is risk-on and the coin's close > 10d EMA > 30d EMA with a positive 14d return; short (paper perpetual) when BTC is risk-off and the mirror holds; chandelier stop %.1f daily ATRs from the best close since entry; exit when the close crosses the 30d EMA; %.1f%% of equity at risk per position; at most %d positions.\n\n",
 			out.RegimeText, out.Params.ATRMult, out.Params.RiskPct, out.Params.MaxPos)
@@ -272,6 +279,28 @@ func (r *cycleRun) trendDesk(st *model.StageRecord) (string, any, error) {
 		}
 		for _, s := range out.Skipped {
 			fmt.Fprintf(&b, "- skipped: %s\n", s)
+		}
+		if c := out.Check; c != nil {
+			fmt.Fprintf(&b, "\n## Event check\n\n%s\n\n", c.Summary)
+			if c.Error != "" {
+				fmt.Fprintf(&b, "Check failed (rules trades went ahead): %s\n\n", c.Error)
+			}
+			if len(c.Results) > 0 {
+				b.WriteString("| Coin | Kind | Side | Ruling | By | Reason |\n|---|---|---|---|---|---|\n")
+				for _, x := range c.Results {
+					why := x.Reason
+					if x.blocks() {
+						why = strings.ReplaceAll(x.Category, "_", " ") + ": " + strings.Join(x.Evidence, " | ")
+					}
+					if x.Voided != "" {
+						why += " — " + x.Voided
+					}
+					fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s |\n", x.Coin, x.Kind, x.Side, x.Decision, x.By, strings.ReplaceAll(why, "|", "/"))
+				}
+			}
+		}
+		if out.Score != nil {
+			fmt.Fprintf(&b, "\nVeto scorecard: %s.\n", out.Score.Verdict)
 		}
 		b.WriteString("\n| Coin | Signal | Score | Reading |\n|---|---|---|---|\n")
 		for _, s := range out.Signals {
@@ -308,8 +337,10 @@ func (r *cycleRun) runTrendDesk() *deskState {
 		st.Regime, st.RegimeText = "unknown", "history unavailable: "+err.Error()
 		return st
 	}
+	var regime *btcRegimeView
 	if f.cfg.BTCRegime {
-		st.BTC = r.runBTCRegime(st)
+		regime = r.btcRegimeSignal()
+		st.BTC = regime
 	}
 	btc := ser["BTC"]
 	bt := btc.Last()
@@ -319,6 +350,32 @@ func (r *cycleRun) runTrendDesk() *deskState {
 	}
 	if !shorts && st.Regime == "risk_off" {
 		st.RegimeText += " (shorts disabled: no new trades)"
+	}
+
+	// 0. Shadow trades (blocked entries and early exits) follow the rules too.
+	shadows := f.loadShadows()
+	defer func() {
+		f.saveShadows(shadows)
+		sc := shadows.score(f.cfg.NewsVeto)
+		st.Score = &sc
+	}()
+	var want *int
+	if regime != nil && regime.Signal.Ready {
+		w := regime.Signal.Want
+		want = &w
+	}
+	btcPx := 0.0
+	if cd := r.snap.Coins["BTC"]; cd != nil {
+		btcPx = cd.PriceUSDT
+	}
+	st.Settled = shadows.update(ser, closed, p, want, btcPx, time.Now())
+	for _, s := range st.Settled {
+		verb := "saved"
+		if s.PnLINR > 0 {
+			verb = "cost"
+		}
+		st.Actions = append(st.Actions, fmt.Sprintf("shadow #%d (%s of %s %s) settled: %s; the rules trade made ₹%+.0f, so the block %s ₹%.0f",
+			s.ID, s.Kind, s.Coin, s.Side, s.ExitWhy, s.PnLINR, verb, math.Abs(s.PnLINR)))
 	}
 
 	// 1. Manage open positions: ratchet trailing stops, exit broken trends.
@@ -425,38 +482,167 @@ func (r *cycleRun) runTrendDesk() *deskState {
 	}
 	sort.Slice(st.Signals, func(i, j int) bool { return st.Signals[i].Score > st.Signals[j].Score })
 	sort.Slice(cands, func(i, j int) bool { return cands[i].score > cands[j].score })
+
+	// 3. One event check on everything the rules book holds or wants: every
+	// open position, the BTC regime sleeve's new position and the entries
+	// the rules want (three spares, so a blocked entry's slot can go to the
+	// next coin).
+	l = f.book()
+	var items []checkItem
+	for coin, pos := range l.Desk {
+		items = append(items, checkItem{Coin: coin, Kind: "position", Side: sideOf(pos), Strategy: strategyOf(pos), SizeINR: round2(pos.Qty * pos.LastINR), PnLINR: round2(pos.UnrealizedINR)})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].Coin < items[j].Coin })
+	if regime != nil {
+		if it, ok := r.btcRegimeEntry(regime, l); ok {
+			items = append(items, it)
+		}
+	}
+	entriesOK, stopWhy := f.entriesAllowed(l)
+	planned := map[string]bool{}
+	if side != "" && entriesOK {
+		free := min(p.MaxPos-l.trendPositions(), f.cfg.MaxOpenPositions-l.openPositions())
+		for _, c := range cands {
+			if free <= 0 || len(planned) >= free+3 {
+				break
+			}
+			d, skipWhy := r.ruleEntry(st, l, ser[c.coin], c.coin, side, c.why, p)
+			if skipWhy != "" {
+				continue
+			}
+			planned[c.coin] = true
+			items = append(items, checkItem{Coin: c.coin, Kind: "entry", Side: side, Strategy: "trend", SizeINR: round2(d.Size), Why: c.why})
+		}
+	}
+	chk, view := r.eventCheck(items)
+	st.Check = view
+
+	// 4. Early exits the check ordered.
+	for _, it := range items {
+		if res := chk[it.key()]; it.Kind == "position" && res.blocks() {
+			r.newsExit(st, res, shadows)
+		}
+	}
+
+	// 5. The BTC regime sleeve acts on its daily decision.
+	if regime != nil {
+		r.applyBTCRegime(st, regime, strategy.RegimeDefaults(), chk, shadows)
+	}
+
+	// 6. New trend entries, in rank order, skipping blocked ones.
 	if side == "" || len(cands) == 0 {
 		return st
 	}
-	if dd := l.drawdownPct(); dd >= f.cfg.MaxDrawdownPct {
-		st.Skipped = append(st.Skipped, fmt.Sprintf("no entries: drawdown %.2f%% ≥ kill-switch %.1f%%", dd, f.cfg.MaxDrawdownPct))
-		return st
-	}
-	if d := l.dailyPnLPct(); d <= -f.cfg.DailyLossLimitPct {
-		st.Skipped = append(st.Skipped, fmt.Sprintf("no entries: today's P&L %.2f%% breaches −%.1f%%", d, f.cfg.DailyLossLimitPct))
+	if !entriesOK {
+		st.Skipped = append(st.Skipped, stopWhy)
 		return st
 	}
 	for _, c := range cands {
 		l = f.book()
-		if len(l.Desk) >= p.MaxPos {
-			st.Skipped = append(st.Skipped, fmt.Sprintf("%s: the desk holds %d positions (max %d)", c.coin, len(l.Desk), p.MaxPos))
+		if n := l.trendPositions(); n >= p.MaxPos {
+			st.Skipped = append(st.Skipped, fmt.Sprintf("%s: the trend sleeve holds %d positions (max %d)", c.coin, n, p.MaxPos))
 			break
 		}
 		if l.openPositions() >= f.cfg.MaxOpenPositions {
 			st.Skipped = append(st.Skipped, fmt.Sprintf("%s: the firm holds %d positions (max %d)", c.coin, l.openPositions(), f.cfg.MaxOpenPositions))
 			break
 		}
-		r.deskEntry(st, l, ser[c.coin], c.coin, side, c.why, p)
+		if f.cfg.NewsVeto && !planned[c.coin] {
+			st.Skipped = append(st.Skipped, c.coin+": not event-checked this cycle (more entries were blocked or skipped than spares); next cycle")
+			continue
+		}
+		d, skipWhy := r.ruleEntry(st, l, ser[c.coin], c.coin, side, c.why, p)
+		if skipWhy != "" {
+			st.Skipped = append(st.Skipped, c.coin+": "+skipWhy)
+			continue
+		}
+		if res, ok := chk[c.coin+"|entry"]; ok {
+			if res.blocks() {
+				r.vetoProposal(d, res)
+				shadows.add(&shadowTrade{Kind: "veto", Coin: c.coin, Side: side, Strategy: "trend", Category: res.Category, Evidence: res.Evidence, By: res.By,
+					CycleID: r.c.ID, OpenedAt: time.Now(), EntryUSDT: d.Price, StopUSDT: d.Stop, BestUSDT: d.Price, SizeINR: d.Size, CostPct: f.roundTripCostPct()})
+				st.Actions = append(st.Actions, "veto "+res.line())
+				continue
+			}
+			d.Event = &res
+		}
+		r.deskOpen(st, l, d)
 	}
 	return st
 }
 
-// deskEntry sizes, limit-checks, records and executes one new desk position.
-func (r *cycleRun) deskEntry(st *deskState, l *Ledger, se *strategy.Series, coin, side, why string, p strategy.Params) {
-	cd := r.snap.Coins[coin]
-	if cd == nil || cd.PriceUSDT <= 0 {
-		st.Skipped = append(st.Skipped, coin+": no live price")
+// entriesAllowed applies the kill switches to new rules entries.
+func (f *Firm) entriesAllowed(l *Ledger) (bool, string) {
+	if dd := l.drawdownPct(); dd >= f.cfg.MaxDrawdownPct {
+		return false, fmt.Sprintf("no entries: drawdown %.2f%% ≥ kill-switch %.1f%%", dd, f.cfg.MaxDrawdownPct)
+	}
+	if d := l.dailyPnLPct(); d <= -f.cfg.DailyLossLimitPct {
+		return false, fmt.Sprintf("no entries: today's P&L %.2f%% breaches −%.1f%%", d, f.cfg.DailyLossLimitPct)
+	}
+	return true, ""
+}
+
+// roundTripCostPct is a shadow trade's round-trip cost: the fee and 5 bps
+// of slippage on each side.
+func (f *Firm) roundTripCostPct() float64 { return 2 * (f.cfg.FeeRate*100 + 0.05) }
+
+func sideOf(p *model.Position) string {
+	if p.Side == "short" {
+		return "short"
+	}
+	return "long"
+}
+
+func strategyOf(p *model.Position) string {
+	if p.Strategy == "" {
+		return "trend"
+	}
+	return p.Strategy
+}
+
+// newsExit closes a rules position the event check ruled out and follows it
+// on with the rules as a shadow trade.
+func (r *cycleRun) newsExit(st *deskState, res checkResult, sb *shadowBook) {
+	f := r.f
+	pos := f.book().Desk[res.Coin]
+	if pos == nil {
 		return
+	}
+	side := "SELL"
+	if pos.Side == "short" {
+		side = "COVER"
+	}
+	o, tr, err := f.execute(r.ctx, execRequest{Coin: res.Coin, Side: side, SellFraction: 1, Source: "news_exit", Style: "standard",
+		MaxSlippageBps: f.cfg.MaxSlippageBps, Note: "Event check exit: " + res.line(), ProposalID: pos.ProposalID, CycleID: r.c.ID, Book: "desk"})
+	switch {
+	case err != nil:
+		st.Skipped = append(st.Skipped, fmt.Sprintf("%s early exit failed: %v", res.Coin, err))
+		return
+	case o.Status == "rejected":
+		st.Skipped = append(st.Skipped, fmt.Sprintf("%s early exit rejected: %s", res.Coin, o.Reason))
+		return
+	}
+	f.announceFill(o, tr)
+	best := pos.ExtremeUSDT
+	if best <= 0 {
+		best = o.AvgPriceUSDT
+	}
+	sb.add(&shadowTrade{Kind: "exit", Coin: res.Coin, Side: sideOf(pos), Strategy: strategyOf(pos), Category: res.Category, Evidence: res.Evidence, By: res.By,
+		CycleID: r.c.ID, OpenedAt: time.Now(), EntryUSDT: o.AvgPriceUSDT, StopUSDT: pos.StopUSDT, BestUSDT: best, SizeINR: o.NotionalINR})
+	line := fmt.Sprintf("early exit %s %s at %.6g: %s", side, res.Coin, o.AvgPriceUSDT, res.line())
+	if tr != nil {
+		line += fmt.Sprintf(", realised %+.0f INR", tr.PnLINR)
+	}
+	st.Actions = append(st.Actions, line)
+	f.memo(r.c.ID, "event_risk_officer", "all", "alert", "Event check: "+res.Coin+" closed early", line, res.Coin, "")
+}
+
+// ruleEntry is the rules' order for a new trend position at the live price,
+// or why there is none.
+func (r *cycleRun) ruleEntry(st *deskState, l *Ledger, se *strategy.Series, coin, side, why string, p strategy.Params) (deskOrder, string) {
+	cd := r.snap.Coins[coin]
+	if cd == nil || cd.PriceUSDT <= 0 || se == nil {
+		return deskOrder{}, "no live price"
 	}
 	t := se.Last()
 	px := cd.PriceUSDT
@@ -472,19 +658,18 @@ func (r *cycleRun) deskEntry(st *deskState, l *Ledger, se *strategy.Series, coin
 		size = strategy.ShortSize(eq, px, stop, p)
 	}
 	if size <= 0 {
-		st.Skipped = append(st.Skipped, fmt.Sprintf("%s: live price %.6g already beyond the stop %.6g", coin, px, stop))
-		return
+		return deskOrder{}, fmt.Sprintf("live price %.6g already beyond the stop %.6g", px, stop)
 	}
 	stopPct := math.Abs(px-stop) / px * 100
-	r.deskOpen(st, l, deskOrder{Coin: coin, Action: action, Price: px, Stop: stop, Size: size, Why: why, Strategy: "trend", Origin: "trend",
+	return deskOrder{Coin: coin, Action: action, Price: px, Stop: stop, Size: size, Why: why, Strategy: "trend", Origin: "trend",
 		Horizon: "until the trailing stop or a 30d-EMA cross", MaxWeight: p.MaxWeight,
-		Rationale: fmt.Sprintf("Trend Desk %s: %s. %s. Initial chandelier stop %.6g (%.1f daily ATRs, %.2f%% away) trails the best close; no profit target. Size risks %.1f%% of equity at the stop, capped at %.0f%% of equity.",
+		Rationale: fmt.Sprintf("Trend rules %s: %s. %s. Initial chandelier stop %.6g (%.1f daily ATRs, %.2f%% away) trails the best close; no profit target. Size risks %.1f%% of equity at the stop, capped at %.0f%% of equity.",
 			side, why, st.RegimeText, stop, p.ATRMult, stopPct, p.RiskPct, p.MaxWeight*100),
 		Checks: []model.Check{
 			{Agent: "trend_trader", Name: "regime", Result: "pass", Detail: st.RegimeText},
 			{Agent: "trend_trader", Name: "signal", Result: "pass", Detail: why},
 			{Agent: "trend_trader", Name: "risk per position", Result: "pass", Detail: fmt.Sprintf("₹%.0f loses %.1f%% of equity (₹%.0f) at a %.2f%% stop", size, p.RiskPct, eq*p.RiskPct/100, stopPct)},
-		}})
+		}}, ""
 }
 
 // deskOrder is a new desk position to open.
@@ -496,6 +681,7 @@ type deskOrder struct {
 	Why, Rationale    string
 	Horizon           string
 	Checks            []model.Check
+	Event             *checkResult // the event check's ruling (nil: not checked)
 }
 
 // deskOpen applies the firm's hard limits to a desk order, records it as a
@@ -553,8 +739,13 @@ func (r *cycleRun) deskOpen(st *deskState, l *Ledger, d deskOrder) bool {
 	if d.Stop > 0 {
 		prop.RiskINR = round2(sz * math.Abs(d.Price-d.Stop) / d.Price)
 	}
-	prop.Approvals = append(prop.Approvals, model.Approval{Step: 1, AgentID: "trend_trader", Role: "Trend Desk (pre-approved mandate)", Model: "deterministic", Decision: "approve",
-		SizeINR: round2(sz), TS: time.Now(), Comment: "Rules-based entry inside the desk's mandate; hard limits checked above"})
+	prop.Approvals = append(prop.Approvals, model.Approval{Step: 1, AgentID: "trend_trader", Role: "Trend Rules (pre-approved rules)", Model: "deterministic", Decision: "approve",
+		SizeINR: round2(sz), TS: time.Now(), Comment: "Rules entry inside the rules book's mandate; hard limits checked above"})
+	if d.Event != nil {
+		c, a := eventApproval(*d.Event, sz)
+		prop.Checks = append(prop.Checks, c)
+		prop.Approvals = append(prop.Approvals, a)
+	}
 	f.store.CreateProposal(prop)
 	o, _, err := f.execute(r.ctx, execRequest{Coin: d.Coin, Side: d.Action, SpendINR: sz, Source: d.Origin, Style: "standard", MaxSlippageBps: f.cfg.MaxSlippageBps,
 		Note: prop.Rationale, ProposalID: prop.ID, CycleID: r.c.ID, StopUSDT: d.Stop, DecisionUSDT: d.Price, Book: "desk", EntryReason: d.Why, Strategy: d.Strategy})
@@ -629,7 +820,7 @@ func (f *Firm) DeskView() map[string]any {
 	sort.Slice(pos, func(i, j int) bool { return pos[i].Qty*pos[i].LastINR > pos[j].Qty*pos[j].LastINR })
 	trades, _ := f.store.ListTrades(10000)
 	return map[string]any{"enabled": f.cfg.TrendDesk, "state": st, "positions": pos, "stats": deskTradeStats(trades),
-		"gross_exposure_inr": round2(l.deskGross()), "value_inr": round2(l.deskValue()), "funding_inr": round2(l.FundingINR)}
+		"gross_exposure_inr": round2(l.deskGross()), "value_inr": round2(l.deskValue()), "funding_inr": round2(l.FundingINR), "council": f.councilView()}
 }
 
 // deskNote tells the PM what the Trend Desk holds and how the trend filter
@@ -650,9 +841,85 @@ func (f *Firm) deskNote(l *Ledger) string {
 	f.trend.mu.Lock()
 	regime := f.trend.regime
 	f.trend.mu.Unlock()
-	note := fmt.Sprintf("\n- The Trend Desk (rules-based, its own book) holds: %s. Those coins are off-limits to your proposals and are counted in the position slots above.", orNone(held))
+	note := fmt.Sprintf("\n- The rules book (Trend Rules) holds: %s. Those coins are off-limits to your proposals and are counted in the position slots above.", orNone(held))
 	if f.cfg.TrendFilter {
 		note += fmt.Sprintf(" Trend filter (hard check in the risk engine): a new BUY needs the coin above its 30-day EMA, and while the BTC regime is risk-off no committee BUY passes. BTC regime now: %s.", strings.ReplaceAll(orNone([]string{regime}), "_", "-"))
 	}
 	return note
+}
+
+// trendPositions counts the alt trend sleeve's positions; the BTC regime
+// sleeve's position has its own allocation and does not take one of its slots.
+func (l *Ledger) trendPositions() int {
+	n := 0
+	for _, p := range l.Desk {
+		if p.Strategy != "btc_regime" {
+			n++
+		}
+	}
+	return n
+}
+
+// buyGate is the trend filter's verdict on this cycle's BUY candidates, so the
+// PM and the systematic sleeve are not offered buys the risk engine rejects.
+type buyGate struct {
+	riskOff string            // the BTC regime reason when no committee BUY can pass
+	blocked map[string]string // coin → reason
+}
+
+func (r *cycleRun) buyGate() buyGate {
+	g := buyGate{blocked: map[string]string{}}
+	f := r.f
+	if !f.cfg.TrendFilter {
+		return g
+	}
+	coins := append([]string{}, r.held...)
+	for _, i := range r.ideas {
+		coins = append(coins, i.Coin)
+	}
+	coins = append(coins, r.candidates...)
+	for _, c := range coins {
+		if _, done := g.blocked[c]; done {
+			continue
+		}
+		ok, why := f.trendGate(c)
+		if ok {
+			continue
+		}
+		if strings.HasPrefix(why, "BTC regime is risk-off") {
+			g.riskOff = why
+		}
+		g.blocked[c] = why
+	}
+	return g
+}
+
+func (g buyGate) ok(coin string) bool { _, b := g.blocked[coin]; return !b }
+
+func (g buyGate) coins() []string {
+	var cs []string
+	for c := range g.blocked {
+		cs = append(cs, c)
+	}
+	sort.Strings(cs)
+	return cs
+}
+
+func (g buyGate) summary() string {
+	if g.riskOff != "" {
+		return "BTC regime is risk-off"
+	}
+	return "below their 30-day EMA: " + strings.Join(g.coins(), ", ")
+}
+
+// instruction tells the PM which BUYs the trend filter will reject.
+func (g buyGate) instruction() string {
+	if g.riskOff != "" {
+		return "No BUY can pass this cycle (trend filter, a hard check in the risk engine): " + g.riskOff + ". Propose only SELLs that the position reviews or the Risk Allocator justify, or nothing; do not propose BUYs or adds."
+	}
+	var parts []string
+	for _, c := range g.coins() {
+		parts = append(parts, c+" ("+g.blocked[c]+")")
+	}
+	return "The trend filter (a hard check in the risk engine) rejects a BUY or an add in: " + strings.Join(parts, "; ") + ". Do not propose them; they are left out of the Risk Allocator's plan and the sizing calculator."
 }

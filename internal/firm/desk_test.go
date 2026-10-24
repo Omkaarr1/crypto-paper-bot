@@ -38,18 +38,35 @@ func TestDeskShortCashFlowsAndReconciliation(t *testing.T) {
 		t.Errorf("P&L check breaks with an open short: %v", chk["details"])
 	}
 
-	// Funding: a positive rate pays the short.
-	f.ledger.LastFundingAt = time.Now().UTC().Truncate(8 * time.Hour).Add(-8 * time.Hour)
-	pos.OpenedAt = f.ledger.LastFundingAt
-	f.store.SetState("positioning", positioningState{Coins: map[string]*model.Positioning{"SOL": {FundingPct: 0.01}}})
-	f.accrueFunding()
-	wantFunding := pos.Qty * 90 * rate * 0.01 / 100
-	near(t, "funding received", f.ledger.Desk["SOL"].FundingINR, wantFunding, 1e-6)
+	// Funding: Binance's settlements after entry (here a 4-hour schedule),
+	// each at its own rate and mark; a positive rate pays the short.
+	ctx := context.Background()
+	pos.OpenedAt = time.Now().Add(-9 * time.Hour)
+	settled := []market.FundingEvent{{Time: pos.OpenedAt.Add(time.Hour), RatePct: 0.01, MarkUSDT: 92}, {Time: pos.OpenedAt.Add(5 * time.Hour), RatePct: -0.005, MarkUSDT: 90}}
+	f.fundingFeed = func(_ context.Context, coin string, since time.Time) ([]market.FundingEvent, bool, error) {
+		var out []market.FundingEvent
+		for _, e := range settled {
+			if coin == "SOL" && e.Time.After(since) {
+				out = append(out, e)
+			}
+		}
+		return out, true, nil
+	}
+	// What the previous rule (one rate per 8 hours) had booked is replaced.
+	const old = 1.23
+	pos.FundingINR, f.ledger.FundingINR = old, old
+	f.ledger.Cash, f.ledger.RealizedINR = f.ledger.Cash+old, f.ledger.RealizedINR+old
+	f.accrueFunding(ctx)
+	wantFunding := pos.Qty*92*rate*0.01/100 + pos.Qty*90*rate*-0.005/100
+	near(t, "funding = the settlements since entry", f.ledger.Desk["SOL"].FundingINR, wantFunding, 1e-6)
+	near(t, "the firm's funding", f.ledger.FundingINR, wantFunding, 1e-6)
 	if chk := f.pnlCheck(); chk["breaks"].(int) != 0 {
 		t.Errorf("P&L check breaks after funding: %v", chk["details"])
 	}
-	f.accrueFunding() // same window: no second payment
-	near(t, "funding paid once per window", f.ledger.FundingINR, wantFunding, 1e-9)
+	f.accrueFunding(ctx) // same hour: not run again
+	f.ledger.LastFundingAt = time.Time{}
+	f.accrueFunding(ctx) // a later hour with no new settlement
+	near(t, "each settlement booked once", f.ledger.FundingINR, wantFunding, 1e-9)
 
 	cover, tr, err := f.fill(execRequest{Coin: "SOL", Side: "COVER", SellFraction: 1, Source: "trail_stop", DecisionUSDT: 90, MaxSlippageBps: 50, Book: "desk"}, book(90, 0.2), rate)
 	if err != nil || cover.Status != "filled" || tr == nil {
@@ -188,7 +205,11 @@ func TestDeskLiveRoundTrip(t *testing.T) {
 	f.store.CreateCycle(c)
 	r := &cycleRun{f: f, ctx: ctx, c: c, snap: snap}
 	st := &deskState{Regime: "forced_short", RegimeText: "test: forced short"}
-	r.deskEntry(st, f.book(), ser["SOL"], "SOL", "short", "test entry", f.trendParams())
+	d, why := r.ruleEntry(st, f.book(), ser["SOL"], "SOL", "short", "test entry", f.trendParams())
+	if why != "" {
+		t.Fatalf("no rules order: %s", why)
+	}
+	r.deskOpen(st, f.book(), d)
 	t.Logf("actions %v skipped %v", st.Actions, st.Skipped)
 	pos := f.book().Desk["SOL"]
 	if pos == nil || pos.Side != "short" {
@@ -235,7 +256,8 @@ func TestBTCRegimeLive(t *testing.T) {
 	f.store.CreateCycle(c)
 	r := &cycleRun{f: f, ctx: ctx, c: c, snap: snap}
 	st := &deskState{}
-	v := r.runBTCRegime(st)
+	v := r.btcRegimeSignal()
+	r.applyBTCRegime(st, v, strategy.RegimeDefaults(), nil, &shadowBook{})
 	t.Logf("day close %s | %s", v.DayClose.Format(time.RFC3339), v.Why)
 	t.Logf("holding %s | sleeve ₹%.0f | action %q | skipped %v", v.Holding, v.SleeveINR, v.Action, st.Skipped)
 	pos := f.book().Desk["BTC"]
@@ -249,7 +271,8 @@ func TestBTCRegimeLive(t *testing.T) {
 			t.Fatalf("regime %d must hold a matching desk position: %+v", v.Signal.Want, pos)
 		}
 		t.Logf("opened %s ₹%.0f (%.1f%% of equity)", pos.Side, pos.Qty*pos.LastINR, pos.Qty*pos.LastINR/f.book().Equity()*100)
-		again := r.runBTCRegime(&deskState{})
+		again := r.btcRegimeSignal()
+		r.applyBTCRegime(&deskState{}, again, strategy.RegimeDefaults(), nil, &shadowBook{})
 		if again.Action != "" {
 			t.Errorf("a second run on the same day must not trade: %s", again.Action)
 		}
@@ -280,7 +303,7 @@ func TestBTCRegimeTransitionsLive(t *testing.T) {
 	step := func(want int) *btcRegimeView {
 		st := &deskState{}
 		v := &btcRegimeView{AllocPct: 50, Holding: "cash", Signal: strategy.RegimeSignal{Ready: true, Want: want, Trend: want, Frac: 0.6, Vol: 0.5}}
-		r.applyBTCRegime(st, v, p)
+		r.applyBTCRegime(st, v, p, nil, &shadowBook{})
 		t.Logf("want %+d → holding %s | %s | skipped %v", want, v.Holding, v.Action, st.Skipped)
 		return v
 	}

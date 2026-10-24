@@ -25,6 +25,9 @@ function stageOutput(s, d) {
       return html`${o.btc_regime ? html`<div class="small"><b>BTC regime:</b> ${o.btc_regime.holding} · <span class="text-2">${o.btc_regime.why}</span></div>` : ""}<div class="small text-2">${o.regime_text}</div>
         ${(o.actions || []).map((a) => html`<div class="small mt-s">${a}</div>`)}
         ${(o.skipped || []).map((a) => html`<div class="tiny muted mt-s">skipped: ${a}</div>`)}
+        ${o.event_check ? html`<div class="small mt-s"><b>Event check:</b> <span class="text-2">${o.event_check.summary}</span></div>
+          ${(o.event_check.results || []).filter((x) => x.decision === "veto" || x.decision === "exit" || x.voided).map((x) => html`<div class="tiny mt-s">${statusBadge(x.voided ? "hold" : "reject", x.voided ? "void" : x.decision)} ${x.coin} ${x.side} · ${x.voided || `${(x.category || "").replaceAll("_", " ")}: ${(x.evidence || [])[0] || ""}`}</div>`)}` : ""}
+        ${o.veto_scorecard ? html`<div class="tiny muted mt-s">Veto scorecard: ${o.veto_scorecard.verdict}</div>` : ""}
         <div class="row wrap mt-s" style="gap:5px">${(o.signals || []).filter((x) => x.side !== "none").map((x) => html`<span class="chip" title="${x.why}">${x.coin} ${statusBadge(x.side === "long" ? "approve" : "reject", x.side)}</span>`)}</div>`;
     case "screening":
       return html`<div class="row wrap">${(o.candidates || []).map((c) => html`<span class="badge primary">${c}</span>`)}</div>`;

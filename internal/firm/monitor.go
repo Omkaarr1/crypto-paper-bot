@@ -29,7 +29,7 @@ func (f *Firm) monitor(ctx context.Context) {
 		}
 		f.ledgerMu.Unlock()
 		f.refreshMarks(ctx)
-		f.accrueFunding()
+		f.accrueFunding(ctx)
 		f.checkExits(ctx)
 		l := f.book()
 		f.recordTick(l)
@@ -146,52 +146,97 @@ func (f *Firm) checkExits(ctx context.Context) {
 	}
 }
 
-// accrueFunding settles perpetual funding on the Trend Desk's shorts at each
-// funding time (00:00, 08:00 and 16:00 UTC) at the coin's latest rate from the
-// Positioning Officer. A positive rate means longs pay shorts. Without a rate
-// the short pays the 0.01% baseline, the conservative side.
-func (f *Firm) accrueFunding() {
-	boundary := time.Now().UTC().Truncate(8 * time.Hour)
-	var st positioningState
+// accrueFunding settles perpetual funding on the Trend Desk's shorts from
+// Binance's own funding records: every settlement after the position's last
+// booked one, at its rate and mark price and on the contract's own schedule
+// (8 hours for most, 4 or 1 for some). A positive rate means longs pay
+// shorts. It runs once an hour, a minute past the hour; a short on a coin
+// with no perpetual pays the 0.01% baseline every 8 hours, the conservative
+// side. The first settlement of a position booked before this rule replaces
+// that rule's estimate with the funding actually settled since entry.
+func (f *Firm) accrueFunding(ctx context.Context) {
+	hour := time.Now().UTC().Add(-time.Minute).Truncate(time.Hour)
+	type short struct {
+		coin          string
+		opened, since time.Time
+	}
+	f.ledgerMu.Lock()
+	l := f.ledger
+	if !hour.After(l.LastFundingAt) {
+		f.ledgerMu.Unlock()
+		return
+	}
+	var shorts []short
+	for c, p := range l.Desk {
+		if p.Side == "short" {
+			since := p.FundingAt
+			if since.IsZero() {
+				since = p.OpenedAt
+			}
+			shorts = append(shorts, short{c, p.OpenedAt, since})
+		}
+	}
+	l.LastFundingAt = hour
+	f.saveLedgerLocked()
+	f.ledgerMu.Unlock()
+
+	// Fetch outside the ledger lock; a coin whose fetch fails is retried next hour.
+	evs := map[string][]market.FundingEvent{}
+	for _, s := range shorts {
+		e, hasPerp, err := f.fundingFeed(ctx, s.coin, s.since)
+		switch {
+		case err != nil:
+			f.warnLimited("funding:"+s.coin, "risk", "trend_trader", fmt.Sprintf("Funding on the %s short not settled this hour (Binance funding history): %v", s.coin, err))
+			continue
+		case !hasPerp:
+			for t := s.since.UTC().Truncate(8 * time.Hour).Add(8 * time.Hour); !t.After(time.Now()); t = t.Add(8 * time.Hour) {
+				e = append(e, market.FundingEvent{Time: t, RatePct: -0.01})
+			}
+		}
+		evs[s.coin] = e
+	}
+	if len(evs) == 0 {
+		return
+	}
 	f.ledgerMu.Lock()
 	defer f.ledgerMu.Unlock()
-	l := f.ledger
-	if !boundary.After(l.LastFundingAt) {
-		return
-	}
-	shorts := 0
-	for _, p := range l.Desk {
-		if p.Side == "short" {
-			shorts++
+	l = f.ledger
+	now := time.Now()
+	for _, s := range shorts {
+		e, ok := evs[s.coin]
+		p := l.Desk[s.coin]
+		if !ok || p == nil || p.Side != "short" || !p.OpenedAt.Equal(s.opened) {
+			continue // closed or replaced while the history was fetched
 		}
-	}
-	if shorts == 0 || l.LastFundingAt.IsZero() {
-		l.LastFundingAt = boundary
-		f.saveLedgerLocked()
-		return
-	}
-	f.store.GetState("positioning", &st)
-	for _, p := range l.Desk {
-		if p.Side != "short" || p.OpenedAt.After(boundary) {
-			continue
+		amt, last := 0.0, s.since
+		for _, ev := range e {
+			if !ev.Time.After(s.since) || ev.Time.After(now) {
+				continue
+			}
+			mark := ev.MarkUSDT
+			if mark <= 0 {
+				mark = p.LastUSDT
+			}
+			amt += p.Qty * mark * l.USDTINR * ev.RatePct / 100
+			if ev.Time.After(last) {
+				last = ev.Time
+			}
 		}
-		rate := -0.01
-		if pos := st.Coins[p.Coin]; pos != nil {
-			rate = pos.FundingPct
+		if p.FundingAt.IsZero() {
+			amt -= p.FundingINR // replace the old estimate with what was actually settled
 		}
-		amt := p.Qty * p.LastUSDT * l.USDTINR * rate / 100
+		p.FundingAt = last
 		p.FundingINR += amt
 		l.Cash += amt
 		l.FundingINR += amt
 		l.RealizedINR += amt
 	}
-	l.LastFundingAt = boundary
 	f.saveLedgerLocked()
 }
 
 func (f *Firm) recordEquity(l *Ledger) {
-	f.store.AddEquity(model.EquityPoint{TS: time.Now(), Equity: round2(l.Equity()), Cash: round2(l.Cash), Invested: round2(l.invested() + l.deskValue()),
-		Realized: round2(l.RealizedINR), Unrealized: round2(l.unrealized())})
+	f.storeErr("the equity point", f.store.AddEquity(model.EquityPoint{TS: time.Now(), Equity: round2(l.Equity()), Cash: round2(l.Cash), Invested: round2(l.invested() + l.deskValue()),
+		Realized: round2(l.RealizedINR), Unrealized: round2(l.unrealized())}))
 }
 
 // recordTick stores the book as marked this pass, for the live P&L chart.
@@ -214,7 +259,7 @@ func (f *Firm) recordTick(l *Ledger) {
 	add("committee", l.Positions)
 	add("desk", l.Desk)
 	sort.Slice(t.Marks, func(i, j int) bool { return math.Abs(t.Marks[i].PnL) > math.Abs(t.Marks[j].PnL) })
-	f.store.AddTick(t)
+	f.storeErr("the live P&L tick", f.store.AddTick(t))
 }
 
 // reconcile rebuilds cash and positions from every recorded execution and

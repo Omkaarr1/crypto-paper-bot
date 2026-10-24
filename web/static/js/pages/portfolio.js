@@ -25,7 +25,9 @@ function deskCard(d, equity) {
   const st = d.state || {}, pos = d.positions || [], stats = d.stats || {};
   const regime = { risk_on: ["approve", "Risk-on: longs"], risk_off: ["reject", "Risk-off: shorts"], neutral: ["hold", "Neutral: no new trades"] }[st.regime] || ["hold", st.regime || "not run yet"];
   const signals = (st.signals || []).filter((s) => s.side !== "none");
-  return card("Trend Desk (rules-based, own book)", html`
+  const cn = d.council || {}, chk = cn.last_check, sc = cn.scorecard || {};
+  const blocks = (chk?.results || []).filter((x) => x.decision === "veto" || x.decision === "exit");
+  return card("Rules book (Trend Rules, event-checked)", html`
     <div class="row wrap" style="gap:10px"><span class="small bold">Alt trend sleeve</span>${statusBadge(regime[0], regime[1])}<span class="small text-2">${st.regime_text || "Runs in the next cycle."}</span></div>
     ${st.btc_regime ? html`<div class="row wrap mt-s" style="gap:10px"><span class="small bold">BTC regime sleeve</span>${statusBadge({ long: "approve", short: "reject", cash: "hold" }[st.btc_regime.holding] || "hold", st.btc_regime.holding)}<span class="small text-2">${st.btc_regime.why}${st.btc_regime.sleeve_inr ? ` · sleeve ${inr(st.btc_regime.sleeve_inr)} (${st.btc_regime.alloc_pct}% of equity)` : ""}</span></div>` : ""}
     <div class="row wrap mt small text-2" style="gap:18px">
@@ -43,16 +45,26 @@ function deskCard(d, equity) {
         <td class="num ${cls(p.unrealized_inr)}">${sinr(p.unrealized_inr)}<div class="tiny">${pct(p.unrealized_pct)}</div></td>
         <td class="num ${cls(p.funding_inr || 0)}">${p.side === "short" ? sinr(p.funding_inr || 0) : "—"}</td>
         <td class="small text-2">${ago(p.opened_at)}<div class="tiny" title="${p.entry_reason || ""}">proposal #${p.proposal_id}</div></td></tr>`)}</tbody></table></div>`
-      : html`<div class="small muted mt">No desk positions open.</div>`}
+      : html`<div class="small muted mt">No rules-book positions open.</div>`}
     ${st.actions?.length ? html`<div class="section-title">Last run (cycle #${st.cycle_id})</div>${st.actions.map((a) => html`<div class="small">${a}</div>`)}` : ""}
-    ${signals.length ? html`<div class="section-title">Coins in a trend now</div><div class="row wrap" style="gap:5px">${signals.map((s) => html`<span class="chip" title="${s.why}">${s.coin} ${statusBadge(s.side === "long" ? "approve" : "reject", s.side)}</span>`)}</div>` : ""}`,
-    { sub: "BTC regime switch (long / perpetual short / cash) and alt trend following; no profit targets" });
+    ${signals.length ? html`<div class="section-title">Coins in a trend now</div><div class="row wrap" style="gap:5px">${signals.map((s) => html`<span class="chip" title="${s.why}">${s.coin} ${statusBadge(s.side === "long" ? "approve" : "reject", s.side)}</span>`)}</div>` : ""}
+    <div class="section-title">Event check ${cn.enabled === false ? statusBadge("hold", "off") : ""}</div>
+    <div class="small text-2">${cn.rule || ""}</div>
+    ${chk ? html`<div class="small mt-s">Last check (cycle #${chk.cycle_id}, ${ago(chk.at)}): ${chk.summary}${chk.ai_called ? "" : " · no AI call needed"}</div>` : html`<div class="small muted mt-s">No check yet.</div>`}
+    ${blocks.map((x) => html`<div class="small mt-s">${statusBadge("reject", x.decision)} <b>${x.coin}</b> ${x.side} · ${(x.category || "").replaceAll("_", " ")} · <span class="text-2">${(x.evidence || [])[0] || ""}</span></div>`)}
+    <div class="row wrap mt small text-2" style="gap:18px">
+      <span>Blocks <b>${(sc.vetoes || 0) + (sc.early_exits || 0)}</b> (${sc.vetoes || 0} vetoes, ${sc.early_exits || 0} early exits)</span>
+      <span>Settled <b>${sc.closed || 0}</b>, open <b>${sc.open || 0}</b></span>
+      <span>Saved vs the rules <b class="${cls(sc.saved_inr || 0)}">${sinr(sc.saved_inr || 0)}</b> settled, <b class="${cls(sc.open_saved_inr || 0)}">${sinr(sc.open_saved_inr || 0)}</b> open</span>
+    </div>
+    ${sc.verdict ? html`<div class="tiny muted mt-s">${sc.verdict}</div>` : ""}`,
+    { sub: "One council: the rules decide entries, sizes, stops and exits; the Event Risk Officer may block only for a cited hard event, and every block is scored" });
 }
 
 function view(pf) {
   const m = pf.metrics, l = pf.limits, pos = pf.positions || [];
   const segs = pos.map((p, i) => ({ label: `${p.coin} ${inr(p.value_inr)}`, value: p.value_inr, color: PALETTE[i % PALETTE.length] }));
-  (pf.desk?.positions || []).forEach((p, i) => segs.push({ label: `${p.coin} ${p.side === "short" ? "short" : "long"} (desk) ${inr(p.value_inr)}`, value: Math.max(0, p.value_inr), color: PALETTE[(pos.length + i) % PALETTE.length] }));
+  (pf.desk?.positions || []).forEach((p, i) => segs.push({ label: `${p.coin} ${p.side === "short" ? "short" : "long"} (rules) ${inr(p.value_inr)}`, value: Math.max(0, p.value_inr), color: PALETTE[(pos.length + i) % PALETTE.length] }));
   segs.push({ label: `Cash ${inr(m.cash)}`, value: m.cash, color: "#e2e8f0" });
   return html`
   <div class="kpis anim">

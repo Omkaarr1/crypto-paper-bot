@@ -2,6 +2,7 @@ package market
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"html"
@@ -60,6 +61,41 @@ func (c *Client) futuresSymbol(ctx context.Context, coin string) (string, error)
 	}
 	c.rememberFutures(coin, "")
 	return "", nil
+}
+
+// FundingEvent is one funding settlement on a perpetual.
+type FundingEvent struct {
+	Time     time.Time
+	RatePct  float64 // positive: longs pay shorts
+	MarkUSDT float64 // mark price per coin at settlement (0 if Binance gave none)
+}
+
+// FundingSince returns the funding settled on the coin's perpetual after
+// since, oldest first, each on the contract's own schedule (8, 4 or 1 hours).
+// hasPerp is false when the coin has no perpetual.
+func (c *Client) FundingSince(ctx context.Context, coin string, since time.Time) (evs []FundingEvent, hasPerp bool, err error) {
+	sym, err := c.futuresSymbol(ctx, coin)
+	if err != nil || sym == "" {
+		return nil, false, err
+	}
+	var fr []struct {
+		Time int64  `json:"fundingTime"`
+		Rate string `json:"fundingRate"`
+		Mark string `json:"markPrice"`
+	}
+	q := url.Values{"symbol": {sym}, "startTime": {strconv.FormatInt(since.UnixMilli()+1, 10)}, "limit": {"1000"}}
+	if err := c.futures(ctx, "/fapi/v1/fundingRate", q, &fr); err != nil {
+		return nil, true, err
+	}
+	per := 1.0
+	if strings.HasPrefix(sym, "1000") {
+		per = 1000 // a 1000-unit contract's mark is for 1000 coins
+	}
+	for _, x := range fr {
+		evs = append(evs, FundingEvent{Time: time.UnixMilli(x.Time), RatePct: pf(x.Rate) * 100, MarkUSDT: pf(x.Mark) / per})
+	}
+	sort.Slice(evs, func(i, j int) bool { return evs[i].Time.Before(evs[j].Time) })
+	return evs, true, nil
 }
 
 func (c *Client) rememberFutures(coin, sym string) {
@@ -344,8 +380,9 @@ var (
 // PairRemovals reads the bodies of recent "Notice of Removal of Spot Trading
 // Pairs" announcements: their titles name no coins. A removed COIN/quote
 // pair (the pair the firm trades) is returned as a delisting for the firm.
-func (c *Client) PairRemovals(ctx context.Context, anns []Announcement, within time.Duration) []Delisting {
-	var out []Delisting
+// Notices whose body could not be read are returned in unread, so a failed
+// fetch is not mistaken for a notice that removes none of the firm's pairs.
+func (c *Client) PairRemovals(ctx context.Context, anns []Announcement, within time.Duration) (out []Delisting, unread []string) {
 	for _, a := range anns {
 		m := pairNoticeRe.FindStringSubmatch(a.Title)
 		if m == nil || a.Code == "" || time.Since(a.Released) > within {
@@ -356,14 +393,53 @@ func (c *Client) PairRemovals(ctx context.Context, anns []Announcement, within t
 				Body string `json:"body"`
 			} `json:"data"`
 		}
-		if err := c.getJSON(ctx, "https://www.binance.com/bapi/composite/v1/public/cms/article/detail/query?articleCode="+url.QueryEscape(a.Code), &v); err != nil {
+		if err := c.getJSON(ctx, "https://www.binance.com/bapi/composite/v1/public/cms/article/detail/query?articleCode="+url.QueryEscape(a.Code), &v); err != nil || strings.TrimSpace(v.Data.Body) == "" {
+			why := "empty body"
+			if err != nil {
+				why = truncate(err.Error(), 120)
+			}
+			unread = append(unread, fmt.Sprintf("%s (released %s): body could not be read (%s)", a.Title, a.Released.Format("2006-01-02"), why))
 			continue
 		}
 		if d := ParsePairRemoval(a, m[1], v.Data.Body, c.quote); d != nil {
 			out = append(out, *d)
 		}
 	}
-	return out
+	return out, unread
+}
+
+// SpotStatus is Binance's trading status for each coin's pair against the
+// quote: TRADING, BREAK (halted or removed) and so on, or "not listed".
+func (c *Client) SpotStatus(ctx context.Context, coins []string) (map[string]string, error) {
+	if len(coins) == 0 {
+		return map[string]string{}, nil
+	}
+	syms := make([]string, len(coins))
+	for i, coin := range coins {
+		syms[i] = c.Symbol(coin)
+	}
+	list, _ := json.Marshal(syms)
+	var v struct {
+		Symbols []struct {
+			Symbol string `json:"symbol"`
+			Status string `json:"status"`
+		} `json:"symbols"`
+	}
+	if err := c.binance(ctx, "/api/v3/exchangeInfo", url.Values{"symbols": {string(list)}}, &v); err != nil {
+		return nil, err
+	}
+	bySym := map[string]string{}
+	for _, s := range v.Symbols {
+		bySym[s.Symbol] = s.Status
+	}
+	out := map[string]string{}
+	for _, coin := range coins {
+		out[coin] = "not listed"
+		if st, ok := bySym[c.Symbol(coin)]; ok {
+			out[coin] = st
+		}
+	}
+	return out, nil
 }
 
 // ParsePairRemoval picks the COIN/quote pairs out of a pair-removal notice.

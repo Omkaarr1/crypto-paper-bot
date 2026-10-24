@@ -207,7 +207,10 @@ func (f *Firm) recentChains(n int) []string {
 			}
 		}
 		line := fmt.Sprintf("#%d %s %s %s: %s", p.ID, p.Action, p.Coin, p.Status, strings.Join(chain, " → "))
-		if executedWithoutCIO {
+		switch {
+		case deskOrigin(p.Origin):
+			line += " (rules book: pre-approved rules trade, event-checked by the Event Risk Officer)"
+		case executedWithoutCIO:
 			line += " ⚠ EXECUTED WITHOUT CIO APPROVAL"
 		}
 		out = append(out, line)
@@ -221,7 +224,7 @@ func (f *Firm) scorecards() (string, string, error) {
 		return "", "", err
 	}
 	var b strings.Builder
-	b.WriteString("| Agent | Kind | Calls | Errors | Avg latency | Cost |\n|---|---|---|---|---|---|\n")
+	b.WriteString("| Agent | Kind | Calls (system agents: runs since the last restart) | Errors | Avg latency | Cost |\n|---|---|---|---|---|---|\n")
 	busiest, bcalls := "", 0
 	totalErr := 0
 	for _, a := range f.org.Agents {
@@ -233,6 +236,10 @@ func (f *Firm) scorecards() (string, string, error) {
 		}
 		if calls > bcalls {
 			busiest, bcalls = a.Name, calls
+		}
+		if a.Kind == "system" {
+			fmt.Fprintf(&b, "| %s | system | %d | — | — | — |\n", a.Name, calls)
+			continue
 		}
 		totalErr += st.Errors
 		fmt.Fprintf(&b, "| %s | %s | %d | %d | %.1fs | $%.4f |\n", a.Name, a.Kind, calls, st.Errors, st.AvgMS/1000, st.CostUSD)
@@ -282,6 +289,15 @@ func (f *Firm) reviewTrade(ctx context.Context, id int64) error {
 		return err
 	}
 	dossier := map[string]any{"trade": t}
+	// The closing order says what ended the trade (stop, target, time stop,
+	// trailing stop or a committee sell) and why.
+	if t.OrderID > 0 {
+		if ords, err := f.store.ListOrdersByID([]int64{t.OrderID}); err == nil && len(ords) == 1 {
+			o := ords[0]
+			dossier["exit_order"] = map[string]any{"id": o.ID, "source": o.Source, "reason": o.Reason, "note": o.Note, "side": o.Side,
+				"avg_price_usdt": o.AvgPriceUSDT, "decision_price_usdt": o.DecisionUSDT, "slippage_bps": o.SlippageBps, "at": o.TS}
+		}
+	}
 	if t.ProposalID > 0 {
 		props, _ := f.store.ListProposals(0, "", 500)
 		for _, p := range props {
@@ -334,3 +350,7 @@ func prefix(p string, xs []string) []string {
 	}
 	return out
 }
+
+// deskOrigin reports whether a proposal came from the Trend Desk (its alt
+// trend sleeve or its BTC regime sleeve).
+func deskOrigin(origin string) bool { return origin == "trend" || origin == "btc_regime" }

@@ -31,6 +31,8 @@ func overview(snap *market.Snapshot) map[string]any {
 		"eth_dominance_pct":         sig(snap.Global.ETHDominance, 4),
 		"total_mcap_change_24h_pct": sig(snap.Global.MarketCapChange24, 3),
 		"universe_breadth_up_24h":   breadth(snap),
+		"btc_usdt":                  btcField(snap, func(c *market.CoinData) float64 { return sig(c.PriceUSDT, 6) }),
+		"btc_change_24h_pct":        btcField(snap, func(c *market.CoinData) float64 { return sig(c.Change24h, 3) }),
 		"snapshot_time":             snap.At.In(ist).Format("02 Jan 15:04 IST"),
 	}
 }
@@ -121,4 +123,12 @@ func union(a []string, b ...[]string) []string {
 		}
 	}
 	return out
+}
+
+// btcField reads a BTC figure from the snapshot, or nil when BTC is missing.
+func btcField(snap *market.Snapshot, get func(*market.CoinData) float64) any {
+	if c := snap.Coins["BTC"]; c != nil && c.PriceUSDT > 0 {
+		return get(c)
+	}
+	return nil
 }

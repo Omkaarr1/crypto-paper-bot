@@ -43,6 +43,12 @@ func main() {
 	regimes := flag.Bool("regimes", false, "suite: print every swing and each strategy's return in it")
 	jsonOut := flag.String("json", "", "suite: also write the results as JSON to this file")
 	flag.BoolVar(&offline, "offline", false, "use cached candles however old (no network)")
+	poc := flag.Int("poc", 0, "proof of concept: ask the AI to take/half/skip this many of the desk's trades (anonymised) and score its choices")
+	pocModel := flag.String("poc-model", "claude-haiku-5-5", "poc: model")
+	pocEffort := flag.String("poc-effort", "high", "poc: effort")
+	pocOut := flag.String("poc-out", "", "poc: write each trade, briefing and decision as JSON lines to this file")
+	pocConc := flag.Int("poc-conc", 4, "poc: concurrent AI calls")
+	pocReplay := flag.String("poc-replay", "", "poc: replay the whole desk with the decisions in this -poc-out file")
 	flag.Parse()
 	if *cache == "" {
 		log.Fatal("-cache is required")
@@ -148,6 +154,15 @@ func main() {
 	ser := deskSeries(d, dp)
 	if *now {
 		printSignals(d, ser, dp)
+		return
+	}
+	if *pocReplay != "" {
+		last := d.times[tEnd-1]
+		replayOverridePOC(d, featsFor(240, 720, 2400), ser, dp, t0, tEnd, *pocReplay, []window{{name: "full"}, {"last 90d", last.Add(-90 * 24 * time.Hour), last}, {"last 30d", last.Add(-30 * 24 * time.Hour), last}})
+		return
+	}
+	if *poc > 0 {
+		runOverridePOC(d, featsFor(240, 720, 2400), ser, dp, t0, tEnd, *poc, *pocModel, *pocEffort, *pocOut, *pocConc)
 		return
 	}
 	runs = append(runs,
