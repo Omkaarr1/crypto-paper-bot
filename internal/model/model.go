@@ -66,7 +66,10 @@ type CycleStats struct {
 	Approved  int     `json:"approved"`
 	Rejected  int     `json:"rejected"`
 	Executed  int     `json:"executed"`
-	Forecasts int     `json:"forecasts"`
+	// Rules-book fills in the cycle (entries, exits, early exits); they skip
+	// the committee's proposals and approvals, so Executed leaves them out.
+	RulesTrades int `json:"rules_trades"`
+	Forecasts   int `json:"forecasts"`
 }
 
 // Cycle is one full pass through the firm's trade lifecycle.

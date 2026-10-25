@@ -263,6 +263,7 @@ func (r *cycleRun) trendDesk(st *model.StageRecord) (string, any, error) {
 	var summary string
 	f.sysWork("trend_trader", r.c.ID, "Trend Desk", func() (string, string, error) {
 		out = r.runTrendDesk()
+		r.countRulesTrades()
 		if len(out.Actions) == 0 {
 			summary = fmt.Sprintf("%s; no trades", out.RegimeText)
 		} else {
@@ -312,6 +313,20 @@ func (r *cycleRun) trendDesk(st *model.StageRecord) (string, any, error) {
 		return "", nil, skip("Trend Desk did not run")
 	}
 	return summary, out, nil
+}
+
+// countRulesTrades records how many rules-book orders filled in this cycle.
+func (r *cycleRun) countRulesTrades() {
+	orders, _ := r.f.store.ListOrders(r.c.ID, 0)
+	n := 0
+	for _, o := range orders {
+		if o.Book == "desk" && o.Status != "rejected" {
+			n++
+		}
+	}
+	r.mu.Lock()
+	r.c.Stats.RulesTrades = n
+	r.mu.Unlock()
 }
 
 func (r *cycleRun) runTrendDesk() *deskState {

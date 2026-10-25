@@ -338,3 +338,26 @@ func TestBTCRegimeTransitionsLive(t *testing.T) {
 		}
 	}
 }
+
+func TestCountRulesTrades(t *testing.T) {
+	f := newTestFirm(t)
+	c := &model.Cycle{StartedAt: time.Now(), Status: "running"}
+	f.store.CreateCycle(c)
+	r := &cycleRun{f: f, c: c}
+	for _, req := range []execRequest{
+		{Coin: "SOL", Side: "SHORT", SpendINR: 9000, Source: "trend_desk", StopUSDT: 110, DecisionUSDT: 100, MaxSlippageBps: 50, Book: "desk", CycleID: c.ID},
+		{Coin: "ETH", Side: "BUY", SpendINR: 5000, Source: "committee", StopUSDT: 90, DecisionUSDT: 100, MaxSlippageBps: 50, CycleID: c.ID},
+		{Coin: "ADA", Side: "SHORT", SpendINR: 9000, Source: "trend_desk", StopUSDT: 110, DecisionUSDT: 100, MaxSlippageBps: 50, Book: "desk", CycleID: c.ID + 1},
+	} {
+		if o, _, err := f.fill(req, book(100, 0.2), 90); err != nil || o.Status != "filled" {
+			t.Fatalf("%s fill: %v %+v", req.Coin, err, o)
+		}
+	}
+	r.countRulesTrades()
+	if got := r.c.Stats.RulesTrades; got != 1 {
+		t.Errorf("rules trades = %d, want 1 (the committee buy and another cycle's short do not count)", got)
+	}
+	if r.c.Stats.Executed != 0 {
+		t.Errorf("committee executed count must stay %d", r.c.Stats.Executed)
+	}
+}

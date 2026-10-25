@@ -28,7 +28,7 @@ The real gaps below were fixed in one batch and deployed on 2026-10-25 00:40 IST
 | 14 | Database write errors were ignored | Logged (rate-limited); a failed ledger save is retried, not dropped |
 | 15 | The post-trade reviewer could not see what closed a trade | It gets the exit order (source, reason, note, prices) |
 | 16 | "$5M below the $5M minimum"; the staff scorecard mixed counts | Two decimals; system agents' runs are labelled "since the last restart" |
-| 17 | Tests could reach the production database | Postgres tests skip on the production URL; a schema-only Neon branch `test` is the test database |
+| 17 | Tests could reach the production database | Postgres tests skip on the production URL; a schema-only Neon branch `test` was the test database (deleted on 2026-10-25) |
 | 18 | `pg_stat_statements` held Neon's provisioning statement with a password | Statistics reset |
 | 19 | (seen after the deploy, cycles 91–92) The board and the auditor called the rules book's wide stops a breach of the "0.5–15% stop" limit, which applies only to committee proposals | The limit is labelled committee-only; the mandate and the charter state the rules book's trailing stops (4 daily ranges, sized so the loss at the stop is 1% of equity) |
 

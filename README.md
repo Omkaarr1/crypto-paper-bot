@@ -123,7 +123,7 @@ go test ./...                                   # SQLite
 TEST_DATABASE_URL=... DATABASE_URL=... go test ./internal/store   # also Postgres
 ```
 
-Postgres tests run in throwaway schemas on `TEST_DATABASE_URL` (the Neon branch `test`, schema-only, direct endpoint). They skip when it points at the production database (`DATABASE_URL`). `DESK_LIVE=1` enables the tests that trade the live Binance order book on a test ledger.
+Postgres tests run in throwaway schemas on `TEST_DATABASE_URL`, a separate Neon branch or database (use a direct endpoint: the pooler drops the per-connection search_path). No test branch exists at present, so they skip; they also skip when it points at the production database (`DATABASE_URL`). `DESK_LIVE=1` enables the tests that trade the live Binance order book on a test ledger.
 
 ## Backtest and research
 

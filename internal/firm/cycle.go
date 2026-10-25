@@ -504,8 +504,12 @@ func (r *cycleRun) headline() string {
 	parts := []string{fmt.Sprintf("%d candidates", len(r.candidates)), fmt.Sprintf("%d ideas", len(r.ideas)),
 		fmt.Sprintf("%d forecasts", s.Forecasts), fmt.Sprintf("%d proposals", s.Proposals),
 		fmt.Sprintf("%d approved", s.Approved), fmt.Sprintf("%d executed", s.Executed)}
+	rules := ""
+	if r.f.cfg.TrendDesk {
+		rules = fmt.Sprintf(". Rules book: %d trade(s)", s.RulesTrades)
+	}
 	l := r.f.book()
-	return strings.Join(parts, " → ") + fmt.Sprintf(". Equity ₹%.0f (%+.2f%%). %d AI calls, $%.3f.", l.Equity(),
+	return strings.Join(parts, " → ") + rules + fmt.Sprintf(". Equity ₹%.0f (%+.2f%%). %d AI calls, $%.3f.", l.Equity(),
 		(l.Equity()-l.StartingCapital)/l.StartingCapital*100, s.LLMCalls, s.CostUSD)
 }
 

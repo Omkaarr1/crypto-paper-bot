@@ -5,12 +5,12 @@ import { openCall, openProposal, mathTable } from "./common.js";
 function list(cycles) {
   if (!cycles.length) return card(null, empty("No cycles yet", "The first cycle starts shortly after launch, or press “Run cycle now”.", "cycle"));
   return card("All trading cycles", html`<div class="table-wrap"><table class="t">
-    <thead><tr><th>#</th><th>Started</th><th>Duration</th><th>Status</th><th>Trigger</th><th>Regime</th><th>Candidates</th><th>Ideas</th><th class="num">Forecasts</th><th class="num">Proposals</th><th class="num">Approved</th><th class="num">Executed</th><th class="num">AI calls</th><th class="num">Cost</th></tr></thead>
+    <thead><tr><th>#</th><th>Started</th><th>Duration</th><th>Status</th><th>Trigger</th><th>Regime</th><th>Candidates</th><th>Ideas</th><th class="num">Forecasts</th><th class="num">Proposals</th><th class="num">Approved</th><th class="num">Executed</th><th class="num">Rules trades</th><th class="num">AI calls</th><th class="num">Cost</th></tr></thead>
     <tbody>${cycles.map((c) => html`<tr class="clickable" data-href="#/cycles/${c.id}">
       <td><b>#${c.id}</b></td><td class="nowrap">${dateTime(c.started_at)}</td><td class="num">${c.ended_at ? dur(new Date(c.ended_at) - new Date(c.started_at)) : html`<span class="badge primary sm">running</span>`}</td>
       <td>${statusBadge(c.status)}</td><td class="text-2">${c.trigger}</td><td>${c.regime ? statusBadge(c.regime === "risk_on" ? "approve" : c.regime === "risk_off" ? "reject" : "hold", titleCase(c.regime)) : "—"}</td>
       <td class="small">${(c.candidates || []).join(", ")}</td><td class="small">${(c.ideas || []).join(", ") || "—"}</td>
-      <td class="num">${c.stats.forecasts}</td><td class="num">${c.stats.proposals}</td><td class="num">${c.stats.approved}</td><td class="num">${c.stats.executed}</td>
+      <td class="num">${c.stats.forecasts}</td><td class="num">${c.stats.proposals}</td><td class="num">${c.stats.approved}</td><td class="num">${c.stats.executed}</td><td class="num">${c.stats.rules_trades || 0}</td>
       <td class="num">${c.stats.llm_calls}</td><td class="num">${usd(c.stats.cost_usd, 3)}</td></tr>`)}</tbody></table></div>`, { flush: true, sub: `${cycles.length} cycles` });
 }
 
@@ -75,7 +75,8 @@ function detail(d) {
       <div class="stat-mini"><span class="v">${dur(durMs)}</span><span class="l">duration</span></div>
       <div class="stat-mini"><span class="v">${c.stats.llm_calls}</span><span class="l">AI calls</span></div>
       <div class="stat-mini"><span class="v">${usd(c.stats.cost_usd, 3)}</span><span class="l">AI cost</span></div>
-      <div class="stat-mini"><span class="v">${c.stats.proposals} / ${c.stats.approved} / ${c.stats.executed}</span><span class="l">proposed / approved / executed</span></div>
+      <div class="stat-mini"><span class="v">${c.stats.proposals} / ${c.stats.approved} / ${c.stats.executed}</span><span class="l">committee: proposed / approved / executed</span></div>
+      <div class="stat-mini"><span class="v">${c.stats.rules_trades || 0}</span><span class="l">rules-book trades</span></div>
       <div class="stat-mini"><span class="v">${d.tasks.length}</span><span class="l">tasks assigned</span></div>
     </div>
     ${c.status === "running" ? html`<div class="progress indeterminate mt"><span></span></div>` : ""}
